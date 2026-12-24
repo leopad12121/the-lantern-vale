@@ -1,132 +1,118 @@
-// Procedural sound, no audio files: wind over the meadow, birds in the
-// pinewood, a chime when a lantern catches, oars and cart wheels.
+// The Lantern Vale — procedural WebAudio. No sound files: wind is filtered
+// noise, birds are little sine chirps, and quest moments ring a soft chime.
+// Everything stays silent until the player's first interaction, and the
+// Sound button can mute it again.
 
 export function createAudio() {
   let ctx = null;
   let master = null;
   let windGain = null;
-  let muted = false;
-  let nextBird = 0;
-  let nextNote = 0;
-  let stepSide = 1;
+  let enabled = true;
+  let birdTimer = 0;
 
-  function start() {
+  function ensure() {
     if (ctx) {
       if (ctx.state === 'suspended') ctx.resume();
-      return;
+      return true;
     }
-    const AudioCtor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtor) return;
-    ctx = new AudioCtor();
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    ctx = new AC();
     master = ctx.createGain();
-    master.gain.value = 0.5;
+    master.gain.value = enabled ? 0.9 : 0;
     master.connect(ctx.destination);
-    // Wind: filtered noise, breathing slowly.
-    const noise = ctx.createBufferSource();
-    const buffer = ctx.createBuffer(1, ctx.sampleRate * 3, ctx.sampleRate);
+
+    // Wind: looping white noise through a slow-breathing lowpass filter.
+    const len = ctx.sampleRate * 3;
+    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     let last = 0;
-    for (let i = 0; i < data.length; i++) {
+    for (let i = 0; i < len; i++) {
       const white = Math.random() * 2 - 1;
-      last = last * 0.96 + white * 0.04;
-      data[i] = last * 3.2;
+      last = last * 0.72 + white * 0.28; // soften toward pink-ish
+      data[i] = last * 1.6;
     }
-    noise.buffer = buffer;
-    noise.loop = true;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
     const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = 480;
-    filter.Q.value = 0.55;
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    filter.Q.value = 0.6;
     windGain = ctx.createGain();
-    windGain.gain.value = 0.1;
-    noise.connect(filter).connect(windGain).connect(master);
-    noise.start();
+    windGain.gain.value = 0.05;
+    source.connect(filter).connect(windGain).connect(master);
+    source.start();
+
+    // Slow gusts: an LFO on the filter cutoff.
     const lfo = ctx.createOscillator();
     lfo.frequency.value = 0.07;
     const lfoGain = ctx.createGain();
     lfoGain.gain.value = 190;
     lfo.connect(lfoGain).connect(filter.frequency);
     lfo.start();
+    return true;
   }
 
-  function tone(freq, dur, type, gain, slideTo = null, delay = 0) {
-    if (!ctx || muted) return;
-    const t0 = ctx.currentTime + delay;
+  function tone(freq, startIn, dur, gain, type = 'sine', slideTo = null) {
+    if (!ctx) return;
+    const t0 = ctx.currentTime + startIn;
     const osc = ctx.createOscillator();
-    const env = ctx.createGain();
+    const g = ctx.createGain();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, t0);
     if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
-    env.gain.setValueAtTime(0, t0);
-    env.gain.linearRampToValueAtTime(gain, t0 + 0.015);
-    env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(env).connect(master);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g).connect(master);
     osc.start(t0);
     osc.stop(t0 + dur + 0.05);
   }
 
-  function noiseBurst(dur, freq, gain) {
-    if (!ctx || muted) return;
-    const source = ctx.createBufferSource();
-    const buffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * dur), ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
-    source.buffer = buffer;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = freq;
-    const env = ctx.createGain();
-    env.gain.value = gain;
-    source.connect(filter).connect(env).connect(master);
-    source.start();
-  }
-
   return {
-    start,
-    toggleMute() {
-      muted = !muted;
-      if (master) master.gain.value = muted ? 0 : 0.5;
-      return muted;
+    unlock() { ensure(); },
+    get enabled() { return enabled; },
+    toggle() {
+      enabled = !enabled;
+      if (enabled) ensure();
+      if (master) master.gain.linearRampToValueAtTime(enabled ? 0.9 : 0, ctx.currentTime + 0.2);
+      return enabled;
     },
-    chime() {
-      tone(1318, 1.1, 'sine', 0.16);
-      tone(1975, 0.9, 'sine', 0.09, null, 0.07);
-      tone(2637, 0.7, 'sine', 0.05, null, 0.14);
+    // Called each frame: wind swells with speed and height, birds by day.
+    update(dt, speed, darkness) {
+      if (!ctx || !enabled) return;
+      const target = 0.035 + Math.min(0.11, Math.abs(speed) * 0.006);
+      windGain.gain.linearRampToValueAtTime(target, ctx.currentTime + 0.25);
+      birdTimer -= dt;
+      if (birdTimer <= 0) {
+        birdTimer = 2.5 + Math.random() * 6;
+        if (darkness < 0.4 && Math.random() < 0.8) {
+          const base = 2100 + Math.random() * 1400;
+          const chirps = 2 + Math.floor(Math.random() * 3);
+          for (let i = 0; i < chirps; i++) {
+            tone(base * (1 + Math.random() * 0.16), i * 0.16, 0.13, 0.018, 'sine', base * 0.82);
+          }
+        } else if (darkness > 0.7 && Math.random() < 0.4) {
+          // A distant owl after dark.
+          tone(392, 0, 0.32, 0.02, 'sine', 349);
+          tone(392, 0.45, 0.4, 0.016, 'sine', 330);
+        }
+      }
     },
-    mote() {
-      tone(1568, 0.5, 'sine', 0.1, 2093);
+    chime(big = false) {
+      if (!ensure()) return;
+      const notes = big ? [523.25, 659.25, 783.99, 1046.5] : [783.99, 1046.5];
+      notes.forEach((f, i) => tone(f, i * 0.11, 1.1, 0.055, 'sine'));
+      notes.forEach((f, i) => tone(f * 2, i * 0.11, 0.5, 0.012, 'sine'));
     },
-    fanfare() {
-      [523, 659, 784, 1046].forEach((freq, i) => tone(freq, 1.3, 'triangle', 0.13, null, i * 0.16));
-    },
-    footstep(running) {
-      stepSide = -stepSide;
-      noiseBurst(0.09, running ? 700 : 520, running ? 0.1 : 0.06);
+    thud() {
+      if (!ensure()) return;
+      tone(96, 0, 0.22, 0.09, 'triangle', 58);
     },
     splash() {
-      noiseBurst(0.32, 900, 0.12);
-    },
-    creak() {
-      tone(140 + Math.random() * 60, 0.22, 'sawtooth', 0.018, 110);
-    },
-    // Ambient life, driven from the game loop.
-    update(time, daylight, speed, mode) {
-      if (!ctx || muted) return;
-      if (windGain) windGain.gain.value = 0.07 + Math.min(speed / 22, 1) * 0.13;
-      if (daylight > 0.45 && time > nextBird) {
-        nextBird = time + 2.5 + Math.random() * 6;
-        const base = 2400 + Math.random() * 1400;
-        tone(base, 0.16, 'sine', 0.035, base * 1.35);
-        tone(base * 1.12, 0.13, 'sine', 0.028, base * 0.9, 0.19);
-      }
-      if (time > nextNote) {
-        nextNote = time + 3.4 + Math.random() * 4.5;
-        const scale = [392, 440, 523, 587, 659, 784];
-        const note = scale[Math.floor(Math.random() * scale.length)];
-        tone(note, 1.8, 'triangle', 0.045);
-        if (Math.random() < 0.4) tone(note * 1.5, 1.5, 'sine', 0.025, null, 0.42);
-      }
-      if (mode === 'cart' && speed > 6 && Math.random() < 0.012) this.creak();
+      if (!ensure()) return;
+      tone(520, 0, 0.3, 0.025, 'sine', 190);
     },
   };
 }
