@@ -1,601 +1,802 @@
-// The Lantern Vale — an open-world keeper's round. Boot, the game loop,
-// interactions, particles and the day turning over the valley.
+// The Lantern Vale — game logic: the keeper, the quest chain, the wind cart,
+// the rowing boat, the day cycle and the HUD. Rendering lives in render.js,
+// the world in world.js, sound in audio.js.
 
-import { buildTerrainGrids, buildPlacements, heightAt, PLACES, WATER_LEVEL } from './world.js';
-import { createRenderer, sunForTime } from './render3d.js';
-import { createInput } from './input.js';
-import { createPlayer, createVehicles, updatePlayer, cameraFor } from './player.js';
 import {
-  QUEST_STEPS, createQuestState, objectiveFor, createVillagers, updateVillagers, dialogueFor,
-} from './quests.js';
-import { paintBaseMap, createHud } from './hud.js';
+  makeWorld, heightAt, roadDistance, WATER_Y, LAKE, VILLAGE, WINDMILL,
+  LIGHTHOUSE, STONE_CIRCLE, PEAK, DOCK, QUEST_LANTERNS,
+} from './world.js';
+import { drawScene, skyFor, mix } from './render.js';
 import { createAudio } from './audio.js';
-import { applyShotScene } from './shots.js';
-import * as models from './models.js';
-import { clamp, dist2d, makeRng } from './random.js';
-
-const canvas = document.getElementById('game');
-const els = {
-  minimap: document.getElementById('minimap'),
-  bigmap: document.getElementById('bigmap'),
-  compass: document.getElementById('compass'),
-  questTitle: document.getElementById('quest-title'),
-  questText: document.getElementById('quest-text'),
-  questDist: document.getElementById('quest-dist'),
-  motes: document.getElementById('motes'),
-  clock: document.getElementById('clock'),
-  staminaWrap: document.getElementById('stamina'),
-  staminaFill: document.getElementById('stamina-fill'),
-  prompt: document.getElementById('prompt'),
-  toast: document.getElementById('toast'),
-  mode: document.getElementById('mode'),
-  title: document.getElementById('title-screen'),
-  help: document.getElementById('help-screen'),
-  mapWrap: document.getElementById('map-screen'),
-  complete: document.getElementById('complete-screen'),
-  completeStats: document.getElementById('complete-stats'),
-};
 
 const params = new URLSearchParams(location.search);
 const seed = Number(params.get('seed')) || 20261224;
-
-const grids = buildTerrainGrids();
-const placements = buildPlacements(seed);
-const renderer = createRenderer(canvas);
-const input = createInput(canvas);
+const shot = params.get('shot');
+const world = makeWorld(seed);
 const audio = createAudio();
-const hud = createHud(els, paintBaseMap());
 
-const game = {
-  player: createPlayer(),
-  vehicles: createVehicles(),
-  quest: createQuestState(),
-  villagers: createVillagers(),
-  placements,
-  dayT: 0.345,
-  time: 0,
-  started: false,
-  shotMode: false,
-  lampLit: false,
-  mapOpen: false,
-  helpOpen: false,
-  particles: [],
-  birds: [],
-  stepAcc: 0,
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const els = {
+  questKicker: document.getElementById('questKicker'),
+  questTitle: document.getElementById('questTitle'),
+  questWhere: document.getElementById('questWhere'),
+  clock: document.getElementById('clock'),
+  motes: document.getElementById('motes'),
+  mode: document.getElementById('mode'),
+  prompt: document.getElementById('prompt'),
+  toast: document.getElementById('toast'),
+  title: document.getElementById('title'),
+  help: document.getElementById('help'),
+  bigmap: document.getElementById('bigmap'),
+  minimap: document.getElementById('minimap'),
+  compass: document.getElementById('compass'),
+  staminaWrap: document.getElementById('staminaWrap'),
+  stamina: document.getElementById('stamina'),
+  soundBtn: document.getElementById('soundBtn'),
 };
-game.player.y = heightAt(game.player.x, game.player.z);
 
-const rng = makeRng(seed ^ 0x5eed);
-for (let flock = 0; flock < 3; flock++) {
-  const center = [[-310, 40], [60, -430], [300, 120]][flock];
-  for (let i = 0; i < 7; i++) {
-    game.birds.push({
-      cx: center[0], cz: center[1], radius: 90 + rng() * 130,
-      height: 62 + rng() * 42, phase: rng() * 6.28, speed: 0.05 + rng() * 0.03,
-      offset: i * 0.55,
-    });
-  }
+const GRAIN = { x: 6, z: 62 };
+const BRAM = world.villagers[0];
+
+const state = {
+  px: -6, pz: 98, py: 0, facing: 0, walkPhase: 0, moving: false,
+  camYaw: 0, camPitch: 0.34, camDist: 17,
+  timeH: 8.0, animT: 0,
+  mode: 'foot', carrying: false,
+  cart: { x: 24, z: 82, yaw: 1.2, speed: 0 },
+  boat: { x: DOCK.x + 34, z: DOCK.z - 14, yaw: 1.35, speed: 0 },
+  litLanterns: [false, false, false, false, false],
+  lampLit: false, emberLit: false,
+  motesTaken: world.motes.map(() => false), moteCount: 0,
+  grainWaiting: false, grainX: GRAIN.x, grainZ: GRAIN.z,
+  quest: 0, stamina: 1, started: false,
+};
+state.py = heightAt(state.px, state.pz);
+
+const discovered = new Set();
+let toastUntil = 0;
+let waterHintAt = 0;
+
+function toast(text, seconds = 4.2) {
+  els.toast.textContent = text;
+  els.toast.style.opacity = '1';
+  toastUntil = performance.now() + seconds * 1000;
 }
 
-// Static model variants, built once and instanced every frame.
-const treeModels = {
-  pine: [0.15, 0.5, 0.85].map((t) => models.pineTree(t)),
-  oak: [0.15, 0.5, 0.85].map((t) => models.oakTree(t)),
-  birch: [0.3, 0.7].map((t) => models.birchTree(t)),
-};
-const treeModelsFar = {
-  pine: [0.3, 0.7].map((t) => models.pineTreeFar(t)),
-  oak: [0.3, 0.7].map((t) => models.oakTreeFar(t)),
-  birch: [0.5].map((t) => models.oakTreeFar(t)),
-};
-const rockModels = [0.6, 0.85, 1.05].map((s) => models.rockModel(s));
-const houseModels = placements.houses.map((house) => models.houseModel(house));
-const stallModels = placements.stalls.map((stall) => models.marketStall(stall.hue));
-const lighthouseFaces = models.lighthouseModel();
-const stonesFaces = models.stoneCircleModel();
-const dockFaces = models.dockModel();
-const lanternLitFaces = models.wayLanternModel(true);
-const lanternDarkFaces = models.wayLanternModel(false);
-const signpostFaces = models.signpostModel();
-const fenceFaces = models.fenceRunModel(24);
-const signposts = [
-  { x: 196, z: 244, rot: 0.8 }, { x: -84, z: 44, rot: -1.2 },
-  { x: 8, z: 466, rot: 2.4 }, { x: 318, z: 322, rot: -0.5 },
-];
-const fences = [
-  { x: 372, z: 330, rot: 0.7 }, { x: 396, z: 356, rot: 0.7 },
-  { x: 128, z: 330, rot: -0.4 }, { x: 104, z: 356, rot: -0.4 },
-  { x: -196, z: 452, rot: 1.1 }, { x: 250, z: 176, rot: 0.2 },
-];
-const flowerColors = ['#e86a92', '#f2f0e4', '#a678d8', '#e8a13c', '#d84f4f'];
-
-const playerPalette = {
-  tunic: [58, 122, 128], trousers: [84, 72, 60], skin: [242, 204, 168], hat: 'cap',
-};
-
-applyShotScene(params.get('shot'), game);
-if (game.shotMode) els.title.style.display = 'none';
-
-function say(message, seconds = 6) {
-  game.quest.message = message;
-  game.quest.messageUntil = game.time + seconds;
-}
-
-function burst(x, y, z, count, color, speed = 5) {
-  for (let i = 0; i < count; i++) {
-    const angle = rng() * Math.PI * 2;
-    const up = rng() * 0.9 + 0.25;
-    game.particles.push({
-      x, y, z,
-      vx: Math.cos(angle) * speed * rng(), vy: up * speed, vz: Math.sin(angle) * speed * rng(),
-      life: 0.9 + rng() * 0.9, age: 0, color, size: 0.55 + rng() * 0.8,
-    });
-  }
-}
-
-function nearestInteractable() {
-  const { player, quest } = game;
-  if (player.mode === 'cart') return { label: 'E — step down from the wind cart', action: 'exit-cart' };
-  if (player.mode === 'boat') return { label: 'E — leave the boat', action: 'exit-boat' };
-  const candidates = [];
-  for (const villager of game.villagers) {
-    const d = dist2d(player.x, player.z, villager.x, villager.z);
-    if (d < 6.5) candidates.push({ d, label: `E — talk with ${villager.name}`, action: 'talk', villager });
-  }
-  for (const lantern of placements.lanterns) {
-    if (lantern.lit) continue;
-    const d = dist2d(player.x, player.z, lantern.x, lantern.z);
-    if (d < 6) {
-      candidates.push({
-        d, action: 'lantern', lantern,
-        label: lantern.quest ? 'E — light the way-lantern' : 'E — light this lantern',
+// ---------- quest chain ----------
+function questInfo() {
+  const lit = state.litLanterns.filter(Boolean).length;
+  switch (state.quest) {
+    case 0: {
+      let best = null, bestD = Infinity;
+      QUEST_LANTERNS.forEach((l, i) => {
+        if (state.litLanterns[i]) return;
+        const d = Math.hypot(l.x - state.px, l.z - state.pz);
+        if (d < bestD) { bestD = d; best = l; }
       });
+      return {
+        kicker: "The Keeper's Round",
+        title: `Light the five way-lanterns along the roads (${lit}/5)`,
+        target: best, label: 'Way-lantern',
+      };
     }
+    case 1:
+      if (!state.carrying) {
+        return {
+          kicker: 'Grain for the Miller',
+          title: "Pick up Bram's grain sack at the market",
+          target: GRAIN, label: 'Grain sack',
+        };
+      }
+      return {
+        kicker: 'Grain for the Miller',
+        title: 'Carry the grain sack to Bram at Windmill Hill — the wind cart is fastest',
+        target: { x: BRAM.x, z: BRAM.z }, label: 'Miller Bram',
+      };
+    case 2:
+      return {
+        kicker: 'The Great Lamp',
+        title: 'Climb to the lighthouse and wake the great lamp before dark',
+        target: LIGHTHOUSE, label: 'The Great Lamp',
+      };
+    case 3:
+      return {
+        kicker: 'Ring in the Night',
+        title: 'Touch the ember stone at the Stone Circle',
+        target: STONE_CIRCLE, label: 'Ember Stone',
+      };
+    default:
+      return {
+        kicker: 'The Vale at Peace',
+        title: state.moteCount >= 30
+          ? 'Every lantern lit, every mote gathered. The vale is yours, keeper.'
+          : `Free roam — gather ember motes (${state.moteCount}/30), row the lake, visit friends`,
+        target: null, label: '',
+      };
   }
-  const cart = game.vehicles.cart;
-  const cartD = dist2d(player.x, player.z, cart.x, cart.z);
-  if (cartD < 7) candidates.push({ d: cartD, label: 'E — take the wind cart', action: 'enter-cart' });
-  const boat = game.vehicles.boat;
-  const boatD = dist2d(player.x, player.z, boat.x, boat.z);
-  if (boatD < 8) candidates.push({ d: boatD, label: 'E — take the rowing boat', action: 'enter-boat' });
-  const lampD = dist2d(player.x, player.z, PLACES.lighthouse.x, PLACES.lighthouse.z);
-  if (lampD < 11 && !game.lampLit) {
-    candidates.push({ d: lampD, label: 'E — light the great lamp', action: 'lamp' });
-  }
-  const stoneD = dist2d(player.x, player.z, PLACES.stones.x, PLACES.stones.z);
-  if (stoneD < 9) candidates.push({ d: stoneD, label: 'E — touch the ember stone', action: 'stones' });
-  candidates.sort((a, b) => a.d - b.d);
-  return candidates[0] ?? null;
 }
 
-function doInteract(target) {
-  const { player, quest } = game;
-  if (!target) return;
-  audio.start();
-  if (target.action === 'talk') {
-    const villager = target.villager;
-    if (villager.role === 'keeper' && quest.step === 0) {
-      quest.step = 1;
-      quest.startedAt = game.time;
-      say(dialogueFor(villager, { ...quest, step: 0 }), 9);
-      audio.chime();
-    } else if (villager.role === 'miller' && quest.step === 2 && quest.carryingGrain) {
-      quest.carryingGrain = false;
-      quest.step = 3;
-      if (game.dayT < 0.68) game.dayT = 0.68;
-      say('Bram: “Grain! And before the wind turned, too.” The light is going — the great lamp next.', 9);
-      audio.fanfare();
-    } else {
-      say(dialogueFor(villager, quest), 7);
+// ---------- input ----------
+const keys = new Set();
+let dragging = false, lastMX = 0, lastMY = 0;
+
+addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  keys.add(k);
+  audio.unlock();
+  if (k === 'e') interact();
+  if (k === 'm') toggleMap();
+  if (k === 'h') toggleHelp();
+  if (k === 'enter' && !state.started) startGame();
+  if (['arrowup', 'arrowdown', ' '].includes(k)) e.preventDefault();
+});
+addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true; lastMX = e.clientX; lastMY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+  audio.unlock();
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  state.camYaw -= (e.clientX - lastMX) * 0.0052;
+  state.camPitch = Math.max(-0.06, Math.min(1.15, state.camPitch + (e.clientY - lastMY) * 0.0042));
+  lastMX = e.clientX; lastMY = e.clientY;
+});
+canvas.addEventListener('pointerup', () => { dragging = false; });
+addEventListener('wheel', (e) => {
+  state.camDist = Math.max(8, Math.min(34, state.camDist + Math.sign(e.deltaY) * 2.2));
+}, { passive: true });
+
+function startGame() {
+  if (state.started) return;
+  state.started = true;
+  els.title.classList.add('hidden');
+  audio.unlock();
+  toast('Five way-lanterns have gone cold. The compass and map will guide you.', 5.5);
+}
+document.getElementById('startBtn').addEventListener('click', startGame);
+document.getElementById('mapBtn').addEventListener('click', () => toggleMap());
+els.soundBtn.addEventListener('click', () => {
+  els.soundBtn.textContent = audio.toggle() ? 'Sound on' : 'Sound off';
+});
+els.help.addEventListener('click', () => toggleHelp());
+els.bigmap.addEventListener('click', () => toggleMap());
+function toggleHelp() {
+  els.help.style.display = els.help.style.display === 'flex' ? 'none' : 'flex';
+}
+function toggleMap() {
+  const open = els.bigmap.style.display !== 'flex';
+  els.bigmap.style.display = open ? 'flex' : 'none';
+  if (open) drawBigMap();
+}
+
+// ---------- interaction ----------
+function nearestInteract() {
+  const d = (x, z) => Math.hypot(x - state.px, z - state.pz);
+  if (state.mode === 'cart') return { label: 'step down from the wind cart', act: dismount };
+  if (state.mode === 'boat') return { label: 'step ashore', act: dismount };
+  const options = [];
+  QUEST_LANTERNS.forEach((l, i) => {
+    if (!state.litLanterns[i] && d(l.x, l.z) < 4.6) {
+      options.push({ dist: d(l.x, l.z), label: 'light the way-lantern', act: () => lightLantern(i) });
     }
-  } else if (target.action === 'lantern') {
-    const lantern = target.lantern;
-    lantern.lit = true;
-    burst(lantern.x, lantern.h + 4, lantern.z, 22, 'warm', 3.4);
-    audio.chime();
-    if (lantern.quest && quest.step === 1) {
-      quest.lanternsLit++;
-      if (quest.lanternsLit >= 5) {
-        quest.step = 2;
-        quest.carryingGrain = true;
-        say('All five way-lanterns burn. Wren’s grain sack is on your shoulder — Bram waits at Windmill Hill.', 9);
-        audio.fanfare();
-      } else {
-        say(`Way-lantern lit — ${quest.lanternsLit} of five.`, 5);
+  });
+  if (state.quest === 1 && !state.carrying && state.grainWaiting && d(GRAIN.x, GRAIN.z) < 4) {
+    options.push({ dist: d(GRAIN.x, GRAIN.z), label: 'shoulder the grain sack', act: pickUpGrain });
+  }
+  if (state.carrying && d(BRAM.x, BRAM.z) < 5.5) {
+    options.push({ dist: d(BRAM.x, BRAM.z), label: 'hand Bram his grain', act: deliverGrain });
+  }
+  if (d(LIGHTHOUSE.x, LIGHTHOUSE.z) < 9 && !state.lampLit) {
+    options.push({ dist: d(LIGHTHOUSE.x, LIGHTHOUSE.z), label: 'wake the great lamp', act: lightLamp });
+  }
+  if (d(STONE_CIRCLE.x, STONE_CIRCLE.z) < 7 && !state.emberLit) {
+    options.push({ dist: d(STONE_CIRCLE.x, STONE_CIRCLE.z), label: 'touch the ember stone', act: touchEmber });
+  }
+  if (d(state.cart.x, state.cart.z) < 5.5) {
+    options.push({ dist: d(state.cart.x, state.cart.z), label: 'board the wind cart', act: boardCart });
+  }
+  if (d(state.boat.x, state.boat.z) < 7.5) {
+    options.push({ dist: d(state.boat.x, state.boat.z), label: 'take the rowing boat', act: boardBoat });
+  }
+  for (const v of world.villagers) {
+    if (state.carrying && v === BRAM) continue;
+    if (d(v.x, v.z) < 4.2) {
+      options.push({ dist: d(v.x, v.z), label: `talk to ${v.name}`, act: () => talk(v) });
+    }
+  }
+  options.sort((a, b) => a.dist - b.dist);
+  return options[0] || null;
+}
+
+function interact() {
+  if (!state.started || shot) return;
+  const option = nearestInteract();
+  if (option) option.act();
+}
+
+function lightLantern(i) {
+  state.litLanterns[i] = true;
+  audio.chime(false);
+  const lit = state.litLanterns.filter(Boolean).length;
+  if (lit >= 5) {
+    state.quest = 1;
+    state.grainWaiting = true;
+    toast('All five way-lanterns burn again. Now — Bram\'s grain waits at the market.', 5.5);
+    audio.chime(true);
+  } else {
+    const words = ['One', 'Two', 'Three', 'Four'];
+    toast(`${words[lit - 1]} way-lantern${lit > 1 ? 's' : ''} lit — ${5 - lit} to go before dusk.`);
+  }
+}
+
+function pickUpGrain() {
+  state.carrying = true;
+  state.grainWaiting = false;
+  audio.thud();
+  toast('Bram\'s grain, ready for the windmill road. The cart stands by the market.');
+}
+
+function deliverGrain() {
+  state.carrying = false;
+  state.quest = 2;
+  audio.chime(true);
+  toast('Bram: "Fine grain, keeper! Now wake the great lamp — dusk is coming."', 5.5);
+}
+
+function lightLamp() {
+  if (state.quest < 2) {
+    toast('The great lamp sleeps. Finish the round first, keeper.');
+    return;
+  }
+  state.lampLit = true;
+  state.quest = 3;
+  if (state.timeH < 17.2) state.timeH = 17.2; // the lighting waits for dusk
+  audio.chime(true);
+  toast('The great lamp wakes and sweeps the vale. One last walk: the Stone Circle.', 6);
+}
+
+function touchEmber() {
+  if (state.quest < 3) {
+    toast('The ember stone is cool and quiet. It is not your hour yet.');
+    return;
+  }
+  state.emberLit = true;
+  state.quest = 4;
+  if (state.timeH < 19.6 && state.timeH > 6) state.timeH = 19.6;
+  audio.chime(true);
+  toast('The ember stone kindles. Lanterns lit, grain delivered, lamp awake — the vale rests, keeper.', 7);
+}
+
+function talk(v) {
+  const line = v.lines[v.lineIdx % v.lines.length];
+  v.lineIdx++;
+  v.yaw = Math.atan2(state.px - v.x, -(state.pz - v.z));
+  toast(`${v.name}: "${line}"`, 5);
+  audio.chime(false);
+}
+
+function boardCart() {
+  state.mode = 'cart';
+  state.cart.speed = 0;
+  toast('The lake breeze fills the sail. W to roll, A/D to steer, E to step down.');
+}
+function boardBoat() {
+  state.mode = 'boat';
+  state.boat.speed = 0;
+  audio.splash();
+  toast('Mirror Lake, smooth as its name. W to row, A/D to turn, E to step ashore.');
+}
+function dismount() {
+  if (state.mode === 'cart') {
+    state.px = state.cart.x + Math.cos(state.cart.yaw) * 3;
+    state.pz = state.cart.z + Math.sin(state.cart.yaw) * 3;
+    state.cart.speed = 0;
+  } else if (state.mode === 'boat') {
+    // Step onto the nearest dry ground, searching outward in a ring.
+    let placed = false;
+    for (let r = 4; r < 90 && !placed; r += 3) {
+      for (let a = 0; a < Math.PI * 2; a += Math.PI / 10) {
+        const x = state.boat.x + Math.sin(a) * r;
+        const z = state.boat.z + Math.cos(a) * r;
+        if (heightAt(x, z) > WATER_Y + 0.35) {
+          state.px = x; state.pz = z; placed = true; break;
+        }
+      }
+    }
+    if (!placed) { state.px = DOCK.x; state.pz = DOCK.z; }
+    state.boat.speed = 0;
+    audio.splash();
+  }
+  state.mode = 'foot';
+  state.py = heightAt(state.px, state.pz);
+}
+
+// Distance to the dock plank walk, shore (DOCK) out to the boat.
+function dockDistance(x, z) {
+  const ax = DOCK.x - 2, az = DOCK.z + 2;
+  const bx = DOCK.x + 33, bz = DOCK.z - 15;
+  const dx = bx - ax, dz = bz - az;
+  const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz)));
+  return Math.hypot(x - (ax + dx * t), z - (az + dz * t));
+}
+
+// ---------- movement ----------
+function collide(x, z) {
+  // Keep out of buildings and landmarks; slide around them.
+  const solids = [
+    ...world.houses.map((h) => [h.x, h.z, 5.2 * h.s]),
+    [WINDMILL.x, WINDMILL.z, 5.4], [LIGHTHOUSE.x, LIGHTHOUSE.z, 4.6],
+  ];
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2 + 0.35;
+    solids.push([STONE_CIRCLE.x + Math.sin(a) * 13, STONE_CIRCLE.z + Math.cos(a) * 13, 1.6]);
+  }
+  for (const [sx, sz, r] of solids) {
+    const dx = x - sx, dz = z - sz;
+    const d = Math.hypot(dx, dz);
+    if (d < r && d > 0.001) {
+      x = sx + (dx / d) * r;
+      z = sz + (dz / d) * r;
+    }
+  }
+  const rr = Math.hypot(x, z);
+  if (rr > 428) { x *= 428 / rr; z *= 428 / rr; }
+  return [x, z];
+}
+
+function updateFoot(dt) {
+  const fwd = [Math.sin(state.camYaw), -Math.cos(state.camYaw)];
+  const right = [Math.cos(state.camYaw), Math.sin(state.camYaw)];
+  let ix = 0, iz = 0;
+  if (keys.has('w') || keys.has('arrowup')) { ix += fwd[0]; iz += fwd[1]; }
+  if (keys.has('s') || keys.has('arrowdown')) { ix -= fwd[0]; iz -= fwd[1]; }
+  if (keys.has('d') || keys.has('arrowright')) { ix += right[0]; iz += right[1]; }
+  if (keys.has('a') || keys.has('arrowleft')) { ix -= right[0]; iz -= right[1]; }
+  const len = Math.hypot(ix, iz);
+  state.moving = len > 0.01;
+  const wantRun = keys.has('shift') && state.stamina > 0.02 && !state.carrying;
+  if (state.moving && wantRun) state.stamina = Math.max(0, state.stamina - dt * 0.24);
+  else state.stamina = Math.min(1, state.stamina + dt * 0.16);
+  if (!state.moving) return;
+  ix /= len; iz /= len;
+  let speed = wantRun ? 12.6 : 7.0;
+  if (state.carrying) speed = 6.0;
+  const aheadH = heightAt(state.px + ix * 3, state.pz + iz * 3);
+  const slope = (aheadH - state.py) / 3;
+  speed *= Math.max(0.42, 1 - Math.max(0, slope) * 0.85);
+  let nx = state.px + ix * speed * dt;
+  let nz = state.pz + iz * speed * dt;
+  // The dock planks carry the keeper out over the water to the boat.
+  const onDock = dockDistance(nx, nz) < 2.4;
+  if (heightAt(nx, nz) < WATER_Y - 0.25 && !onDock) {
+    // Too deep to wade: stop at the shore and hint at the boat.
+    if (performance.now() - waterHintAt > 6000) {
+      waterHintAt = performance.now();
+      toast('Mirror Lake is deep here. Wren\'s boat waits at the dock.');
+    }
+    nx = state.px; nz = state.pz;
+  }
+  [nx, nz] = collide(nx, nz);
+  state.px = nx; state.pz = nz;
+  state.py = onDock && heightAt(nx, nz) < WATER_Y + 0.7 ? WATER_Y + 0.7 : heightAt(nx, nz);
+  const targetFacing = Math.atan2(ix, -iz);
+  let diff = targetFacing - state.facing;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  state.facing += diff * Math.min(1, dt * 10);
+  state.walkPhase += dt * (wantRun ? 11.5 : 8.2);
+}
+
+function updateCart(dt) {
+  const cart = state.cart;
+  const onRoad = roadDistance(cart.x, cart.z) < 4.6;
+  const maxSpeed = onRoad ? 27 : 11.5;
+  if (keys.has('w')) cart.speed += (onRoad ? 13 : 7) * dt;
+  if (keys.has('s')) cart.speed -= 16 * dt;
+  // Slope pulls at the cart; grass drags at the wheels.
+  const fx = Math.sin(cart.yaw), fz = -Math.cos(cart.yaw);
+  const slope = (heightAt(cart.x + fx * 4, cart.z + fz * 4) - heightAt(cart.x, cart.z)) / 4;
+  cart.speed -= slope * 9.5 * dt;
+  cart.speed -= cart.speed * (onRoad ? 0.16 : 0.85) * dt;
+  cart.speed = Math.max(-6, Math.min(maxSpeed, cart.speed));
+  const steer = (keys.has('a') ? -1 : 0) + (keys.has('d') ? 1 : 0);
+  if (steer !== 0 && Math.abs(cart.speed) > 0.4) {
+    cart.yaw += steer * dt * 1.15 * Math.sign(cart.speed) * Math.min(1, Math.abs(cart.speed) / 9);
+  }
+  let nx = cart.x + fx * cart.speed * dt;
+  let nz = cart.z + fz * cart.speed * dt;
+  if (heightAt(nx, nz) < WATER_Y - 0.1) {
+    cart.speed = 0;
+    toast('The cart will not swim. Back her up with S.');
+    nx = cart.x; nz = cart.z;
+  }
+  [nx, nz] = collide(nx, nz);
+  cart.x = nx; cart.z = nz;
+  state.px = nx; state.pz = nz;
+  state.py = heightAt(nx, nz);
+  state.facing = cart.yaw;
+  state.moving = Math.abs(cart.speed) > 0.5;
+  // The camera eases in behind the cart while rolling.
+  if (Math.abs(cart.speed) > 4 && !dragging) {
+    let diff = cart.yaw - state.camYaw;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    state.camYaw += diff * Math.min(1, dt * 1.1);
+  }
+}
+
+function updateBoat(dt) {
+  const boat = state.boat;
+  if (keys.has('w')) boat.speed += 5.2 * dt;
+  if (keys.has('s')) boat.speed -= 4.2 * dt;
+  boat.speed -= boat.speed * 0.34 * dt;
+  boat.speed = Math.max(-3.4, Math.min(9.5, boat.speed));
+  const steer = (keys.has('a') ? -1 : 0) + (keys.has('d') ? 1 : 0);
+  if (steer !== 0) boat.yaw += steer * dt * 0.85 * (0.4 + Math.min(1, Math.abs(boat.speed) / 6));
+  const fx = Math.sin(boat.yaw), fz = -Math.cos(boat.yaw);
+  const nx = boat.x + fx * boat.speed * dt;
+  const nz = boat.z + fz * boat.speed * dt;
+  if (heightAt(nx, nz) > WATER_Y - 0.55) {
+    boat.speed *= -0.25; // bump the shore and drift back
+  } else {
+    boat.x = nx; boat.z = nz;
+  }
+  state.px = boat.x; state.pz = boat.z;
+  state.py = WATER_Y;
+  state.facing = boat.yaw;
+  state.moving = Math.abs(boat.speed) > 0.4;
+  if (Math.abs(boat.speed) > 2.5 && !dragging) {
+    let diff = boat.yaw - state.camYaw;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    state.camYaw += diff * Math.min(1, dt * 0.9);
+  }
+}
+
+function updateVillagers(dt) {
+  for (const v of world.villagers) {
+    v.wanderT -= dt;
+    const dx = v.tx - v.x, dz = v.tz - v.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.6 || v.wanderT <= 0) {
+      v.moving = false;
+      if (v.wanderT <= -2.5 - (v.seedPhase % 2)) {
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.random() * (v === BRAM ? 7 : 13);
+        v.tx = v.homeX + Math.sin(a) * r;
+        v.tz = v.homeZ + Math.cos(a) * r;
+        v.wanderT = 9;
       }
     } else {
-      say('The lantern catches with a soft gold sigh.', 4);
+      v.moving = true;
+      v.yaw = Math.atan2(dx, -dz);
+      v.x += (dx / dist) * 1.7 * dt;
+      v.z += (dz / dist) * 1.7 * dt;
+      v.walkPhase = (v.walkPhase || 0) + dt * 6.4;
     }
-  } else if (target.action === 'enter-cart') {
-    player.mode = 'cart';
-    player.x = game.vehicles.cart.x;
-    player.z = game.vehicles.cart.z;
-    say('Wind cart: W to roll, A/D to steer, E to step down. Roads are fastest.', 6);
-  } else if (target.action === 'exit-cart') {
-    player.mode = 'foot';
-    player.x += Math.cos(player.heading) * 3.4;
-    player.z -= Math.sin(player.heading) * 3.4;
-    game.vehicles.cart.speed = 0;
-  } else if (target.action === 'enter-boat') {
-    player.mode = 'boat';
-    player.x = game.vehicles.boat.x;
-    player.z = game.vehicles.boat.z;
-    say('Rowing boat: W to row, A/D to turn. Mirror Lake is yours.', 6);
-    audio.splash();
-  } else if (target.action === 'exit-boat') {
-    player.mode = 'foot';
-    game.vehicles.boat.speed = 0;
-    audio.splash();
-  } else if (target.action === 'lamp') {
-    game.lampLit = true;
-    if (game.dayT < 0.752) game.dayT = 0.752;
-    burst(PLACES.lighthouse.x, heightAt(PLACES.lighthouse.x, PLACES.lighthouse.z) + 30, PLACES.lighthouse.z, 60, 'warm', 8);
-    audio.fanfare();
-    if (quest.step === 3) {
-      quest.step = 4;
-      say('The great lamp turns over the lake. One last walk: the ember stone at the Stone Circle.', 9);
-    } else {
-      say('The great lamp is lit.', 6);
-    }
-  } else if (target.action === 'stones') {
-    burst(PLACES.stones.x, heightAt(PLACES.stones.x, PLACES.stones.z) + 3, PLACES.stones.z, 90, 'warm', 9);
-    audio.fanfare();
-    if (quest.step === 4) {
-      quest.step = 5;
-      quest.finishedAt = game.time;
-      const minutes = Math.max(1, Math.round((quest.finishedAt - quest.startedAt) / 60));
-      els.completeStats.textContent =
-        `The round is complete in ${minutes} minute${minutes === 1 ? '' : 's'}, with ${quest.motes} ember motes gathered. ` +
-        'Every lantern in the vale is burning. The valley stays open — sail, drive, wander.';
-      els.complete.style.display = '';
-      const best = Number(localStorage.getItem('lantern-vale-motes') || 0);
-      if (quest.motes > best) localStorage.setItem('lantern-vale-motes', String(quest.motes));
-      say('The ember stone hums, and the whole vale glows back.', 9);
-    } else {
-      say('The ember stone is warm as a held hand. It hums, faintly.', 6);
+  }
+}
+
+const LANDMARKS = [
+  ['Ember Village', VILLAGE, 46, 'Ember Village — market day, as every day.'],
+  ['Mirror Lake', LAKE, 108, 'Mirror Lake, keeping the sky.'],
+  ['Windmill Hill', WINDMILL, 40, 'Windmill Hill. The sails never quite stop.'],
+  ['The Lighthouse', LIGHTHOUSE, 42, 'The lighthouse, its great lamp sleeping.'],
+  ['The Stone Circle', STONE_CIRCLE, 38, 'The Stone Circle, older than the village.'],
+  ['The Snow Peak', PEAK, 120, 'The snow peak watches over the vale.'],
+];
+
+function updateDiscoveries() {
+  for (const [name, pos, radius, line] of LANDMARKS) {
+    if (discovered.has(name)) continue;
+    if (Math.hypot(pos.x - state.px, pos.z - state.pz) < radius) {
+      discovered.add(name);
+      if (state.started) toast(line);
     }
   }
 }
 
 function collectMotes() {
-  const { player, quest } = game;
-  for (const mote of placements.motes) {
-    if (mote.taken) continue;
-    if (dist2d(player.x, player.z, mote.x, mote.z) < 4.6 && Math.abs(player.y + 2 - mote.h) < 6) {
-      mote.taken = true;
-      quest.motes++;
-      burst(mote.x, mote.h, mote.z, 16, 'warm', 3);
-      audio.mote();
-      say(`Ember mote gathered — ${quest.motes} of ${placements.motes.length}.`, 3.5);
+  world.motes.forEach((mote, i) => {
+    if (state.motesTaken[i]) return;
+    if (Math.hypot(mote.x - state.px, mote.z - state.pz) < 3.4) {
+      state.motesTaken[i] = true;
+      state.moteCount++;
+      audio.chime(false);
+      if (state.moteCount === 30) toast('Thirty ember motes! The vale glows a little warmer for you.', 6);
+      else if (state.moteCount % 10 === 0) toast(`${state.moteCount} ember motes gathered.`);
     }
-  }
+  });
 }
 
-function buildScene(camera, sun) {
-  const { player } = game;
-  const instances = [];
-  const shadows = [];
-  const sprites = [];
-  const darkness = clamp(1 - sun.daylight, 0, 1);
-  const near = (x, z, r) => dist2d(player.x, player.z, x, z) < r;
+// ---------- maps ----------
+const mapPaint = document.createElement('canvas');
+mapPaint.width = 440; mapPaint.height = 440;
+{
+  const mctx = mapPaint.getContext('2d');
+  const img = mctx.createImageData(440, 440);
+  for (let j = 0; j < 440; j++) {
+    for (let i = 0; i < 440; i++) {
+      const x = i * 2 - 440;
+      const z = j * 2 - 440;
+      const h = heightAt(x, z);
+      let c;
+      if (h < WATER_Y) c = [70, 128, 170];
+      else if (h > 42) c = [228, 234, 240];
+      else if (h > 24) c = [128, 146, 96];
+      else c = mix([96, 148, 72], [128, 170, 84], Math.min(1, h / 18));
+      if (h >= WATER_Y && roadDistance(x, z) < 4.4) c = [186, 152, 104];
+      const o = (j * 440 + i) * 4;
+      img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255;
+    }
+  }
+  mctx.putImageData(img, 0, 0);
+}
+const worldToMap = (x, z, size) => [((x + 440) / 880) * size, ((z + 440) / 880) * size];
 
-  for (const tree of placements.trees) {
-    const treeDist = dist2d(player.x, player.z, tree.x, tree.z);
-    if (treeDist > 820) continue;
-    const variants = treeDist < 360 ? treeModels[tree.kind] : treeModelsFar[tree.kind];
-    instances.push({
-      faces: variants[Math.floor(tree.tint * variants.length) % variants.length],
-      x: tree.x, y: tree.h - 0.3, z: tree.z, rot: tree.rot, scale: tree.scale,
-    });
-    if (treeDist < 300) shadows.push({ x: tree.x, y: tree.h, z: tree.z, r: 3.2 * tree.scale });
-  }
-  for (const rock of placements.rocks) {
-    if (!near(rock.x, rock.z, 420)) continue;
-    instances.push({
-      faces: rockModels[Math.floor(rock.squash * 3) % 3],
-      x: rock.x, y: rock.h, z: rock.z, rot: rock.rot, scale: rock.scale,
-    });
-  }
-  placements.houses.forEach((house, i) => {
-    instances.push({ faces: houseModels[i], x: house.x, y: house.h - 0.4, z: house.z, rot: house.rot, scale: 1 });
-    shadows.push({ x: house.x, y: house.h, z: house.z, r: house.w * 0.72 });
-    if (darkness > 0.25) {
-      sprites.push({
-        kind: 'glow', tone: 'warm', x: house.x, y: house.h + 3.2, z: house.z,
-        r: 7, alpha: darkness * 0.4,
-      });
-    }
-  });
-  for (let i = 0; i < placements.stalls.length; i++) {
-    const stall = placements.stalls[i];
-    instances.push({ faces: stallModels[i], x: stall.x, y: stall.h, z: stall.z, rot: stall.rot, scale: 1 });
-    shadows.push({ x: stall.x, y: stall.h, z: stall.z, r: 2.6 });
-  }
-  const lighthouseY = heightAt(PLACES.lighthouse.x, PLACES.lighthouse.z);
-  instances.push({ faces: lighthouseFaces, x: PLACES.lighthouse.x, y: lighthouseY - 0.5, z: PLACES.lighthouse.z, rot: 0.7, scale: 1 });
-  shadows.push({ x: PLACES.lighthouse.x, y: lighthouseY, z: PLACES.lighthouse.z, r: 6 });
-  if (game.lampLit) {
-    const lampY = lighthouseY + 30.5;
-    sprites.push({ kind: 'glow', tone: 'warm', x: PLACES.lighthouse.x, y: lampY, z: PLACES.lighthouse.z, r: 26, alpha: 0.55 + darkness * 0.45 });
-    const beamAngle = game.time * 0.45;
-    for (const flip of [0, Math.PI]) {
-      const a = beamAngle + flip;
-      instances.push({
-        faces: [models.face([
-          [0, 0, 0],
-          [Math.sin(a) * 210, -16, Math.cos(a) * 210],
-          [Math.sin(a + 0.09) * 210, -4, Math.cos(a + 0.09) * 210],
-        ], [255, 226, 160], { glow: true, alpha: 0.16 + darkness * 0.2 })],
-        x: PLACES.lighthouse.x, y: lampY, z: PLACES.lighthouse.z, rot: 0, scale: 1,
-      });
+function drawMarkers(mctx, size, labels) {
+  const spots = [
+    ['Ember Village', VILLAGE], ['Mirror Lake', LAKE], ['Windmill', WINDMILL],
+    ['Lighthouse', LIGHTHOUSE], ['Stone Circle', STONE_CIRCLE], ['Snow Peak', PEAK],
+  ];
+  mctx.font = '15px Georgia, serif';
+  for (const [name, pos] of spots) {
+    const [mx, mz] = worldToMap(pos.x, pos.z, size);
+    mctx.fillStyle = '#fdf6e0';
+    mctx.beginPath(); mctx.arc(mx, mz, 4, 0, Math.PI * 2); mctx.fill();
+    mctx.strokeStyle = 'rgba(30,36,44,0.8)'; mctx.lineWidth = 1.4; mctx.stroke();
+    if (labels) {
+      mctx.fillStyle = 'rgba(20,26,34,0.92)';
+      mctx.fillText(name, mx + 8, mz + 5);
     }
   }
-  const windmillY = heightAt(PLACES.windmill.x, PLACES.windmill.z);
-  instances.push({
-    faces: models.windmillModel(game.time * (0.5 + sun.dusk * 0.2)),
-    x: PLACES.windmill.x, y: windmillY - 0.4, z: PLACES.windmill.z, rot: -0.65, scale: 1,
-  });
-  shadows.push({ x: PLACES.windmill.x, y: windmillY, z: PLACES.windmill.z, r: 6 });
-  const stonesY = heightAt(PLACES.stones.x, PLACES.stones.z);
-  instances.push({ faces: stonesFaces, x: PLACES.stones.x, y: stonesY - 0.3, z: PLACES.stones.z, rot: 0.4, scale: 1 });
-  sprites.push({
-    kind: 'glow', tone: 'warm', x: PLACES.stones.x, y: stonesY + 2.4, z: PLACES.stones.z,
-    r: 9 + Math.sin(game.time * 2.2) * 1.4, alpha: 0.35 + darkness * 0.55,
-  });
-  instances.push({
-    faces: dockFaces, x: PLACES.dock.x, y: WATER_LEVEL - 0.4, z: PLACES.dock.z, rot: 0.12, scale: 1,
-  });
-  for (const sign of signposts) {
-    instances.push({ faces: signpostFaces, x: sign.x, y: heightAt(sign.x, sign.z), z: sign.z, rot: sign.rot, scale: 1 });
+  const info = questInfo();
+  if (info.target) {
+    const [tx, tz] = worldToMap(info.target.x, info.target.z, size);
+    const [px, pz] = worldToMap(state.px, state.pz, size);
+    mctx.strokeStyle = 'rgba(240,201,110,0.95)';
+    mctx.lineWidth = 2.4;
+    mctx.setLineDash([7, 6]);
+    mctx.beginPath(); mctx.moveTo(px, pz); mctx.lineTo(tx, tz); mctx.stroke();
+    mctx.setLineDash([]);
+    const pulse = 6 + Math.sin(state.animT * 4) * 2;
+    mctx.fillStyle = '#f0c96e';
+    mctx.beginPath(); mctx.arc(tx, tz, pulse, 0, Math.PI * 2); mctx.fill();
+    mctx.strokeStyle = '#7a5a1e'; mctx.lineWidth = 2; mctx.stroke();
   }
-  for (const fence of fences) {
-    instances.push({ faces: fenceFaces, x: fence.x, y: heightAt(fence.x, fence.z), z: fence.z, rot: fence.rot, scale: 1 });
+  const [px, pz] = worldToMap(state.px, state.pz, size);
+  mctx.save();
+  mctx.translate(px, pz);
+  mctx.rotate(state.facing);
+  mctx.fillStyle = '#fdf6e0';
+  mctx.strokeStyle = 'rgba(30,36,44,0.9)';
+  mctx.beginPath();
+  mctx.moveTo(0, -10); mctx.lineTo(6.5, 7); mctx.lineTo(0, 3.4); mctx.lineTo(-6.5, 7);
+  mctx.closePath(); mctx.fill(); mctx.stroke();
+  mctx.restore();
+}
+
+function drawMinimap() {
+  const mctx = els.minimap.getContext('2d');
+  const size = 198;
+  // Crop a 300-metre window of the painted map around the keeper.
+  const srcSize = 150; // map pixels (1 px = 2 m)
+  const [cx, cz] = worldToMap(state.px, state.pz, 440);
+  mctx.clearRect(0, 0, size, size);
+  mctx.drawImage(mapPaint, cx - srcSize / 2, cz - srcSize / 2, srcSize, srcSize, 0, 0, size, size);
+  const toMini = (x, z) => [
+    ((x - state.px) / 300 + 0.5) * size,
+    ((z - state.pz) / 300 + 0.5) * size,
+  ];
+  const info = questInfo();
+  if (info.target) {
+    const [tx, tz] = toMini(info.target.x, info.target.z);
+    mctx.strokeStyle = 'rgba(240,201,110,0.95)';
+    mctx.lineWidth = 2.2;
+    mctx.setLineDash([6, 5]);
+    mctx.beginPath(); mctx.moveTo(size / 2, size / 2); mctx.lineTo(tx, tz); mctx.stroke();
+    mctx.setLineDash([]);
+    const pulse = 5.5 + Math.sin(state.animT * 4) * 1.8;
+    mctx.fillStyle = '#f0c96e';
+    mctx.beginPath(); mctx.arc(tx, tz, pulse, 0, Math.PI * 2); mctx.fill();
+    mctx.strokeStyle = '#7a5a1e'; mctx.lineWidth = 1.8; mctx.stroke();
   }
-  for (const lantern of placements.lanterns) {
-    if (!near(lantern.x, lantern.z, 720)) continue;
-    instances.push({
-      faces: lantern.lit ? lanternLitFaces : lanternDarkFaces,
-      x: lantern.x, y: lantern.h, z: lantern.z, rot: lantern.id, scale: 1,
-    });
-    if (lantern.lit) {
-      sprites.push({
-        kind: 'glow', tone: 'warm', x: lantern.x, y: lantern.h + 4, z: lantern.z,
-        r: 6.5, alpha: 0.24 + darkness * 0.72,
-      });
-    } else if (lantern.quest && game.quest.step === 1) {
-      sprites.push({
-        kind: 'glow', tone: 'cool', x: lantern.x, y: lantern.h + 4.6, z: lantern.z,
-        r: 4.4 + Math.sin(game.time * 3.4) * 0.9, alpha: 0.5,
-      });
-    }
+  for (const [, pos] of [['', VILLAGE], ['', WINDMILL], ['', LIGHTHOUSE], ['', STONE_CIRCLE]]) {
+    const [mx, mz] = toMini(pos.x, pos.z);
+    if (mx < 4 || mx > size - 4 || mz < 4 || mz > size - 4) continue;
+    mctx.fillStyle = 'rgba(253,246,224,0.95)';
+    mctx.beginPath(); mctx.arc(mx, mz, 3.4, 0, Math.PI * 2); mctx.fill();
   }
-  for (const flower of placements.flowers) {
-    if (!near(flower.x, flower.z, 135)) continue;
-    sprites.push({
-      kind: 'flower', x: flower.x, y: flower.h + 0.85 * flower.scale, z: flower.z,
-      r: 0.34 * flower.scale, color: flowerColors[Math.floor(flower.hue * flowerColors.length) % flowerColors.length],
-    });
+  mctx.save();
+  mctx.translate(size / 2, size / 2);
+  mctx.rotate(state.facing);
+  mctx.fillStyle = '#fdf6e0';
+  mctx.strokeStyle = 'rgba(30,36,44,0.9)';
+  mctx.beginPath();
+  mctx.moveTo(0, -10); mctx.lineTo(6.5, 7); mctx.lineTo(0, 3.4); mctx.lineTo(-6.5, 7);
+  mctx.closePath(); mctx.fill(); mctx.stroke();
+  mctx.restore();
+  mctx.fillStyle = 'rgba(253,246,224,0.95)';
+  mctx.font = 'bold 12px Georgia, serif';
+  mctx.textAlign = 'center';
+  mctx.fillText('N', size / 2, 15);
+  mctx.textAlign = 'left';
+}
+
+function drawBigMap() {
+  const bctx = document.getElementById('bigmapCanvas').getContext('2d');
+  bctx.drawImage(mapPaint, 0, 0, 620, 620);
+  drawMarkers(bctx, 620, true);
+}
+
+// ---------- compass + HUD ----------
+function drawCompass() {
+  const cctx = els.compass.getContext('2d');
+  const W = 440, H = 52;
+  cctx.clearRect(0, 0, W, H);
+  const bearing = ((state.camYaw * 180) / Math.PI % 360 + 360) % 360;
+  const pxPerDeg = W / 130;
+  const wrap = (deg) => {
+    let d = deg - bearing;
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    return d;
+  };
+  cctx.textAlign = 'center';
+  const labels = [[0, 'N'], [45, 'NE'], [90, 'E'], [135, 'SE'], [180, 'S'], [225, 'SW'], [270, 'W'], [315, 'NW']];
+  for (let deg = 0; deg < 360; deg += 15) {
+    const off = wrap(deg);
+    if (Math.abs(off) > 66) continue;
+    const x = W / 2 + off * pxPerDeg;
+    cctx.fillStyle = 'rgba(240,230,204,0.85)';
+    cctx.fillRect(x - 1, 34, 2, deg % 45 === 0 ? 11 : 7);
   }
-  for (const mote of placements.motes) {
-    if (mote.taken || !near(mote.x, mote.z, 340)) continue;
-    sprites.push({
-      kind: 'mote', x: mote.x, y: mote.h + Math.sin(game.time * 1.8 + mote.phase) * 0.7, z: mote.z,
-      r: 2.6, alpha: 0.55 + darkness * 0.45,
-    });
+  cctx.font = '17px Georgia, serif';
+  for (const [deg, label] of labels) {
+    const off = wrap(deg);
+    if (Math.abs(off) > 64) continue;
+    const x = W / 2 + off * pxPerDeg;
+    cctx.fillStyle = deg === 0 ? '#f0c96e' : '#f2ead8';
+    cctx.fillText(label, x, 26);
   }
-  for (const villager of game.villagers) {
-    if (!near(villager.x, villager.z, 460)) continue;
-    instances.push({
-      faces: models.personModel(villager.palette, {
-        walkPhase: villager.walkPhase ?? 0, stride: villager.stride ?? 0,
-        bob: 0, carrying: false, lantern: !!villager.lantern && darkness > 0.2,
-      }),
-      x: villager.x, y: villager.y ?? heightAt(villager.x, villager.z), z: villager.z,
-      rot: villager.heading, scale: 1,
-    });
-    shadows.push({ x: villager.x, y: villager.y ?? 0, z: villager.z, r: 1.1 });
+  const info = questInfo();
+  if (info.target) {
+    const targetBearing = ((Math.atan2(info.target.x - state.px, -(info.target.z - state.pz)) * 180) / Math.PI + 360) % 360;
+    const off = Math.max(-64, Math.min(64, wrap(targetBearing)));
+    const x = W / 2 + off * pxPerDeg;
+    cctx.fillStyle = '#f0c96e';
+    cctx.beginPath();
+    cctx.moveTo(x, 36); cctx.lineTo(x - 7, 48); cctx.lineTo(x + 7, 48);
+    cctx.closePath(); cctx.fill();
   }
-  // Vehicles, then the keeper themself.
-  const cart = game.vehicles.cart;
-  instances.push({
-    faces: models.windCartModel(player.sail, player.wheelSpin),
-    x: cart.x, y: heightAt(cart.x, cart.z) + 0.15, z: cart.z, rot: cart.heading, scale: 1,
-  });
-  shadows.push({ x: cart.x, y: heightAt(cart.x, cart.z), z: cart.z, r: 3 });
-  const boat = game.vehicles.boat;
-  instances.push({
-    faces: models.rowBoatModel(player.oarPhase),
-    x: boat.x, y: WATER_LEVEL + 0.1 + Math.sin(game.time * 1.6) * 0.1, z: boat.z, rot: boat.heading, scale: 1,
-  });
-  if (player.mode === 'foot') {
-    instances.push({
-      faces: models.personModel(playerPalette, {
-        walkPhase: player.walkPhase, stride: player.stride, bob: player.bob,
-        carrying: game.quest.carryingGrain, lantern: darkness > 0.25,
-      }),
-      x: player.x, y: player.y, z: player.z, rot: player.heading, scale: 1.04,
-    });
-    shadows.push({ x: player.x, y: Math.max(player.y, WATER_LEVEL), z: player.z, r: 1.15 });
-    if (darkness > 0.25) {
-      sprites.push({ kind: 'glow', tone: 'warm', x: player.x, y: player.y + 2.1, z: player.z, r: 6, alpha: darkness * 0.65 });
-    }
+  cctx.fillStyle = '#fdf6e0';
+  cctx.beginPath();
+  cctx.moveTo(W / 2, 2); cctx.lineTo(W / 2 - 6, 12); cctx.lineTo(W / 2 + 6, 12);
+  cctx.closePath(); cctx.fill();
+  cctx.textAlign = 'left';
+}
+
+function updateHud() {
+  const info = questInfo();
+  els.questKicker.textContent = info.kicker;
+  els.questTitle.textContent = info.title;
+  if (info.target) {
+    const dist = Math.round(Math.hypot(info.target.x - state.px, info.target.z - state.pz));
+    els.questWhere.textContent = `${info.label} · ${dist} m`;
   } else {
-    const seatY = player.mode === 'cart' ? heightAt(cart.x, cart.z) + 1.55 : WATER_LEVEL + 0.75;
-    instances.push({
-      faces: models.personModel(playerPalette, {
-        walkPhase: 0, stride: 0, bob: player.bob, carrying: false, lantern: false,
-      }),
-      x: player.x - Math.sin(player.heading) * (player.mode === 'cart' ? 1.45 : 0.4),
-      y: seatY,
-      z: player.z - Math.cos(player.heading) * (player.mode === 'cart' ? 1.45 : 0.4),
-      rot: player.heading, scale: 1.04,
-    });
+    els.questWhere.textContent = 'The roads are lit. Wander well.';
   }
-  // Objective beacon: a gold pillar you can steer by.
-  const objective = objectiveFor(game.quest, placements);
-  if (objective && near(objective.x, objective.z, 520)) {
-    const oy = heightAt(objective.x, objective.z);
-    sprites.push({
-      kind: 'glow', tone: 'warm', x: objective.x, y: oy + 7 + Math.sin(game.time * 2.6) * 1.2, z: objective.z,
-      r: 5.5, alpha: 0.75,
-    });
-    const markerScale = clamp(dist2d(player.x, player.z, objective.x, objective.z) / 70, 0.32, 1);
-    instances.push({
-      faces: [models.face([[0, 0, 0], [1.1, 2.2, 0], [0, 4.4, 0], [-1.1, 2.2, 0]], [255, 214, 92], { glow: true, alpha: 0.9 })],
-      x: objective.x, y: oy + 5.4 + Math.sin(game.time * 2.6) * 0.8, z: objective.z,
-      rot: game.time * 1.8, scale: markerScale,
-    });
+  const hh = Math.floor(state.timeH) % 24;
+  const mm = Math.floor((state.timeH % 1) * 60);
+  els.clock.textContent = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  els.motes.textContent = `✦ ${state.moteCount} ember motes`;
+  els.mode.textContent = state.mode === 'cart' ? 'Wind cart'
+    : state.mode === 'boat' ? 'Rowing boat'
+    : state.carrying ? 'Carrying grain' : 'On foot';
+  const option = state.started ? nearestInteract() : null;
+  if (option) {
+    els.prompt.innerHTML = `<b>E</b> — ${option.label}`;
+    els.prompt.style.opacity = '1';
+  } else {
+    els.prompt.style.opacity = '0';
   }
-  for (const bird of game.birds) {
-    const a = bird.phase + game.time * bird.speed + bird.offset;
-    sprites.push({
-      kind: 'bird',
-      x: bird.cx + Math.cos(a) * bird.radius,
-      y: bird.height + Math.sin(game.time * 0.7 + bird.offset * 3) * 4,
-      z: bird.cz + Math.sin(a) * bird.radius,
-      phase: bird.offset * 7,
-    });
-  }
-  for (const particle of game.particles) {
-    sprites.push({
-      kind: 'glow', tone: particle.color === 'cool' ? 'cool' : 'warm',
-      x: particle.x, y: particle.y, z: particle.z,
-      r: particle.size * 2.2, alpha: clamp(1 - particle.age / particle.life, 0, 1) * 0.85,
-    });
-  }
-  return { camera, sun, grids, instances, shadows, sprites, time: game.time };
+  if (performance.now() > toastUntil) els.toast.style.opacity = '0';
+  els.staminaWrap.style.opacity = state.stamina < 0.98 && state.mode === 'foot' ? '1' : '0';
+  els.stamina.style.width = `${Math.round(state.stamina * 100)}%`;
+  drawCompass();
+  drawMinimap();
 }
 
-function updateParticles(dt) {
-  for (const particle of game.particles) {
-    particle.age += dt;
-    particle.x += particle.vx * dt;
-    particle.y += particle.vy * dt;
-    particle.z += particle.vz * dt;
-    particle.vy -= 3.4 * dt;
-    particle.vx *= 1 - dt * 0.7;
-    particle.vz *= 1 - dt * 0.7;
+// ---------- staged screenshot scenes (?shot=...) ----------
+function stageShot(name) {
+  state.started = true;
+  state.animT = 14.25; // fixed phase: deterministic renders
+  const setMotes = (n) => {
+    state.moteCount = n;
+    state.motesTaken = world.motes.map((_, i) => i < n);
+  };
+  const place = (x, z, yaw, pitch, dist, timeH) => {
+    state.px = x; state.pz = z;
+    state.py = heightAt(x, z);
+    state.facing = yaw;
+    state.camYaw = yaw; state.camPitch = pitch; state.camDist = dist;
+    state.timeH = timeH;
+  };
+  if (name === 'cover') {
+    state.litLanterns = [true, true, false, false, false];
+    setMotes(7);
+    place(52, 122, 0.95, 0.24, 22, 17.5);
+    // Title stays up over the dusk vista.
+    state.started = false;
+    toastUntil = 0;
+  } else if (name === 'village') {
+    els.title.classList.add('hidden');
+    state.litLanterns = [true, true, true, true, true];
+    state.quest = 1;
+    state.grainWaiting = true;
+    setMotes(11);
+    place(-4, 83, 0.12, 0.29, 14, 10.07);
+    toast('Bram\'s grain, ready for the windmill road.', 3600);
+  } else if (name === 'cart') {
+    els.title.classList.add('hidden');
+    state.litLanterns = [true, true, true, true, true];
+    state.quest = 2;
+    setMotes(16);
+    state.mode = 'cart';
+    state.cart = { x: 224, z: 130, yaw: 0.29, speed: 15 };
+    place(224, 130, 0.29, 0.35, 20, 14.03);
+    toast('The lake breeze fills the sail — the great lamp waits.', 3600);
+  } else if (name === 'dusk') {
+    els.title.classList.add('hidden');
+    state.litLanterns = [true, true, true, true, true];
+    state.quest = 3;
+    state.lampLit = true;
+    setMotes(21);
+    place(230, -6, 0.45, 0.17, 30, 17.8);
+    toast('The great lamp is lit. One last walk: the Stone Circle.', 3600);
   }
-  game.particles = game.particles.filter((p) => p.age < p.life);
-  // Dust off the cart wheels and spray off the oars.
-  const { player } = game;
-  if (player.mode === 'cart' && Math.abs(game.vehicles.cart.speed) > 7 && rng() < 0.55) {
-    game.particles.push({
-      x: player.x - Math.sin(player.heading) * 2.4 + (rng() - 0.5) * 2,
-      y: player.y + 0.6, z: player.z - Math.cos(player.heading) * 2.4 + (rng() - 0.5) * 2,
-      vx: (rng() - 0.5) * 1.6, vy: 1 + rng() * 1.6, vz: (rng() - 0.5) * 1.6,
-      life: 0.8 + rng() * 0.6, age: 0, color: 'warm', size: 0.8 + rng(),
-    });
-  }
-  if ((player.mode === 'boat' && Math.abs(game.vehicles.boat.speed) > 3) || player.swimming) {
-    if (rng() < 0.4) {
-      game.particles.push({
-        x: player.x + (rng() - 0.5) * 3, y: WATER_LEVEL + 0.4, z: player.z + (rng() - 0.5) * 3,
-        vx: (rng() - 0.5) * 1.2, vy: 1.4 + rng(), vz: (rng() - 0.5) * 1.2,
-        life: 0.55, age: 0, color: 'cool', size: 0.55,
-      });
-    }
-  }
+  updateHud();
 }
+if (shot) stageShot(shot);
 
-let lastStamp = performance.now();
-function frame(stamp) {
+// ---------- main loop ----------
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+}
+addEventListener('resize', resize);
+resize();
+
+let lastNow = performance.now();
+function frame(now) {
   requestAnimationFrame(frame);
-  const dt = clamp((stamp - lastStamp) / 1000, 0.001, 0.05);
-  lastStamp = stamp;
-  game.time += dt;
-
-  if (!game.started) {
-    // Title backdrop: a slow orbit over the village at golden hour.
-    const a = game.time * 0.05 + 2.4;
-    const camera = {
-      x: PLACES.village.x + Math.sin(a) * 120,
-      y: heightAt(PLACES.village.x, PLACES.village.z) + 42,
-      z: PLACES.village.z + Math.cos(a) * 120,
-      yaw: a + Math.PI, pitch: 0.3,
-    };
-    updateVillagers(game.villagers, game.player, game.time, dt);
-    renderer.draw(buildScene(camera, sunForTime(game.dayT, camera)));
-    input.endFrame();
-    return;
-  }
-
-  if (input.justPressed('m')) {
-    game.mapOpen = !game.mapOpen;
-    els.mapWrap.style.display = game.mapOpen ? '' : 'none';
-  }
-  if (input.justPressed('h')) {
-    game.helpOpen = !game.helpOpen;
-    els.help.style.display = game.helpOpen ? '' : 'none';
-  }
-  if (input.justPressed('escape')) {
-    game.mapOpen = false;
-    game.helpOpen = false;
-    els.mapWrap.style.display = 'none';
-    els.help.style.display = 'none';
-    els.complete.style.display = 'none';
-  }
-
-  if (!game.mapOpen && !game.helpOpen) {
-    updatePlayer(game.player, game.vehicles, input, dt, game.time);
-    updateVillagers(game.villagers, game.player, game.time, dt);
-    collectMotes();
-    const target = nearestInteractable();
-    if (input.justPressed('e')) doInteract(target);
-    game.currentPrompt = target?.label ?? null;
-    // Footsteps land with the stride.
-    if (game.player.mode === 'foot' && game.player.speed > 1.2) {
-      game.stepAcc += dt * game.player.speed;
-      if (game.stepAcc > 3.1) {
-        game.stepAcc = 0;
-        if (game.player.swimming) audio.splash();
-        else audio.footstep(game.player.speed > 8);
-      }
+  const dt = Math.min(0.05, (now - lastNow) / 1000);
+  lastNow = now;
+  if (!shot) {
+    state.animT += dt;
+    if (state.started) {
+      state.timeH = (state.timeH + dt * (24 / 480)) % 24; // a day in ~8 minutes
+      if (state.mode === 'foot') updateFoot(dt);
+      else if (state.mode === 'cart') updateCart(dt);
+      else updateBoat(dt);
+      updateVillagers(dt);
+      updateDiscoveries();
+      collectMotes();
+      const speed = state.mode === 'cart' ? state.cart.speed
+        : state.mode === 'boat' ? state.boat.speed
+        : state.moving ? 7 : 0;
+      audio.update(dt, speed, skyFor(state.timeH).darkness);
+    } else {
+      // Behind the title, the vale drifts gently.
+      state.camYaw = Math.sin(state.animT * 0.05) * 0.35;
+      updateVillagers(dt);
     }
   }
-
-  if (!game.shotMode) game.dayT = (game.dayT + dt / 480) % 1;
-  updateParticles(dt);
-  const camera = cameraFor(game.player, game.time);
-  const sun = sunForTime(game.dayT, camera);
-  renderer.draw(buildScene(camera, sun));
-  audio.update(game.time, sun.daylight, game.player.speed, game.player.mode);
-  hud.update({
-    player: game.player,
-    objective: objectiveFor(game.quest, placements),
-    placements,
-    quest: game.quest,
-    step: QUEST_STEPS[game.quest.step],
-    time: game.time,
-    dayT: game.dayT,
-    prompt: game.currentPrompt,
-    message: game.time < game.quest.messageUntil ? game.quest.message : '',
-    mapOpen: game.mapOpen,
-  });
-  input.endFrame();
+  drawScene(ctx, canvas.width, canvas.height, state, world);
+  if (!shot) updateHud();
 }
 requestAnimationFrame(frame);
-
-function begin() {
-  if (game.started) return;
-  game.started = true;
-  els.title.style.display = 'none';
-  audio.start();
-  say('Ember Village, market morning. Keeper Wren waits by the plaza lantern.', 7);
-}
-document.getElementById('begin-button').addEventListener('click', begin);
-window.addEventListener('keydown', (event) => {
-  if (!game.started && (event.key === 'Enter' || event.key === ' ')) begin();
-});
-document.getElementById('sound-button').addEventListener('click', (event) => {
-  audio.start();
-  const muted = audio.toggleMute();
-  event.currentTarget.textContent = muted ? 'Sound off' : 'Sound on';
-});
-document.getElementById('map-button').addEventListener('click', () => {
-  game.mapOpen = !game.mapOpen;
-  els.mapWrap.style.display = game.mapOpen ? '' : 'none';
-});
-document.getElementById('complete-close').addEventListener('click', () => {
-  els.complete.style.display = 'none';
-});
