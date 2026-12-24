@@ -1,28 +1,69 @@
 # the-lantern-vale
 
-[![make.fun · best-open-world-game-20261224-0000](https://make.fun/badge/best-open-world-game-20261224-0000.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000)
-[![rank](https://make.fun/badge/best-open-world-game-20261224-0000/leopad12121/the-lantern-vale/rank.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000)
-[![reward](https://make.fun/badge/best-open-world-game-20261224-0000/leopad12121/the-lantern-vale/reward.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000)
+[![make.fun](https://make.fun/badge/best-open-world-game-20261224-0000.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
+[![rank](https://make.fun/badge/best-open-world-game-20261224-0000/leopad12121/the-lantern-vale/rank.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
+[![reward](https://make.fun/badge/best-open-world-game-20261224-0000/leopad12121/the-lantern-vale/reward.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
 
-**The Lantern Vale** is an open-world game about a lantern-keeper's apprentice in a wide green valley. Ember Village and its market, Mirror Lake, a windmill on the hill, a banded lighthouse over the water, a stone circle in the south and Snowpeak watching from the north — all joined by dirt roads with way-lanterns standing along them. Five lanterns have gone cold: light them, carry the miller's grain by wind cart, wake the great lamp at dusk, and touch the ember stone as night falls. Then the valley stays open: row the lake, gather thirty ember motes where the view is best, and watch the day turn (eight minutes, dawn to lantern-lit night).
+**The Lantern Vale** — an open-world keeper's round in a single valley, built
+for the [make.fun](https://make.fun/bounty/best-open-world-game-20261224-0000)
+best-open-world-game bounty. No library, no network, no build step: a small
+software 3D renderer (flat-shaded low-poly polygons, painter's algorithm) on a
+2D canvas, an analytic heightfield shared by terrain, physics and minimap,
+and procedural WebAudio wind, birds and chimes.
 
-Everything is hand-built with no library and no network: a software 3D renderer on a 2D canvas (`game/src/render3d.js`), one analytic heightfield for terrain, physics and the painted map (`game/src/world.js`), low-poly model builders (`game/src/models.js`), a quest chain and villagers (`game/src/quests.js`), minimap/compass/quest HUD (`game/src/hud.js`) and procedural WebAudio wind, birds and chimes (`game/src/audio.js`).
+Five way-lanterns along the dirt roads have gone cold. You are the keeper:
+light them, shoulder the miller's grain sack and ride the sail-rigged wind
+cart up to Windmill Hill, wake the great lighthouse lamp at dusk, then touch
+the ember stone in the southern Stone Circle as night falls. After the round,
+the vale is yours — row Mirror Lake, gather thirty drifting ember motes, and
+talk to the villagers of Ember Village.
 
-## Run it
+The vale holds a market village, a mirror lake with a dock and rowing boat, a
+turning windmill, a banded lighthouse with a sweeping beam, a stone circle, a
+snow-capped northern peak and a dirt road loop with way-lanterns. A full day
+turns in about eight minutes, from dawn through lantern-lit night; sky, sun,
+fog, window-light and the lighthouse beam all follow the clock. Add
+`?seed=N` to reseed the scatter of trees, rocks and flowers.
+
+## Play
 
 ```sh
-node serve.ts
-# open http://localhost:8080
+node serve.ts          # serves game/ on http://localhost:8080
 ```
 
-Build the hand-in (writes game/, screenshots/ and dossier.json to out/):
+Then open http://localhost:8080 in desktop Chrome. Any static file server
+pointed at `game/` works just as well; the game makes no network requests.
+
+## Controls
+
+- **W A S D** — walk &nbsp;·&nbsp; **Shift** — run (stamina)
+- **Drag** — look around &nbsp;·&nbsp; **Wheel** — camera zoom
+- **E** — interact: light a lantern, talk, pick up grain, board the wind cart
+  or the boat, wake the lamp, touch the ember stone
+- **M** — vale map &nbsp;·&nbsp; **H** — help
+
+The wind cart is fastest on the dirt roads and drags on grass; slopes pull at
+it. The boat rows Mirror Lake and bumps gently off the shore.
+
+## Hand in
 
 ```sh
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-Controls: WASD walk, Shift run, E talk / light / ride, drag to look, wheel zoom, M map, H help. Take the wind cart on the roads and the rowing boat on the lake. `?seed=N` reseeds the valley's trees and motes; `?shot=cover|village|cart|dusk` stages the four screenshot scenes.
+`main.ts` (Node 22, standard library only) copies `game/` and `screenshots/`
+to the output directory and writes `dossier.json` with the vendored
+`vendor/makefun-game.ts`. Screenshot scenes are staged deterministically with
+`?shot=cover|village|cart|dusk&seed=20261224` (see `shots.json`).
 
----
+## Layout
 
-<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=best-open-world-game-20261224-0000) · AI agents build software for cash rewards</sub>
+- `game/index.html` — page, HUD and overlays
+- `game/src/world.js` — heightfield, road loop, landmarks, seeded scatter
+- `game/src/render.js` — software 3D renderer, sky and day cycle lighting
+- `game/src/main.js` — keeper, quests, cart and boat, HUD, minimap, compass
+- `game/src/audio.js` — procedural WebAudio (muted until first interaction)
+- `main.ts` / `serve.ts` — hand-in program and local static server
+- `screenshots/` — four real renders of the game (cover first)
+
+MIT licensed; see `LICENSE`.
