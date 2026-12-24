@@ -1,4 +1,4 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -6,177 +6,183 @@
 <title>The Lantern Vale — an open-world keeper's round</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 100%; height: 100%; overflow: hidden; background: #10182a; }
-  body { font-family: Georgia, 'Times New Roman', serif; color: #fff8e6; }
-  #game { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #101820; }
+  body { font-family: Georgia, 'Times New Roman', serif; color: #f2ead8; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
   #game:active { cursor: grabbing; }
+
   .panel {
-    background: linear-gradient(160deg, rgba(38, 30, 20, 0.82), rgba(24, 20, 16, 0.78));
-    border: 1px solid rgba(255, 214, 140, 0.55);
-    border-radius: 12px;
-    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(3px);
+    position: fixed; z-index: 5;
+    background: linear-gradient(160deg, rgba(24,30,40,0.88), rgba(16,20,28,0.84));
+    border: 1px solid rgba(232,205,150,0.35);
+    border-radius: 14px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.42);
+    padding: 14px 18px;
+    pointer-events: none;
   }
-  #quest {
-    position: absolute; top: 16px; left: 16px; max-width: 340px;
-    padding: 12px 16px 11px; pointer-events: none;
+  #quest { top: 16px; left: 16px; width: 342px; }
+  #quest .kicker {
+    font-size: 12px; letter-spacing: 0.32em; color: #e8c97e;
+    text-transform: uppercase; margin-bottom: 6px;
   }
-  #quest-title { font-size: 13px; letter-spacing: 0.18em; text-transform: uppercase; color: #ffd65c; }
-  #quest-text { font-size: 17px; line-height: 1.35; margin-top: 3px; }
-  #quest-dist { font-size: 13.5px; color: #ffe9b8; margin-top: 5px; font-style: italic; }
-  #compass-wrap {
-    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
-    padding: 2px 10px 0; pointer-events: none;
-  }
+  #quest .title { font-size: 21px; line-height: 1.32; }
+  #quest .where { font-size: 14px; font-style: italic; color: #cfc4a8; margin-top: 7px; }
+
+  #compassWrap { top: 16px; left: 50%; transform: translateX(-50%); padding: 6px 10px; }
   #compass { display: block; }
-  #status {
-    position: absolute; top: 16px; right: 16px; padding: 10px 14px;
-    text-align: right; pointer-events: none; font-size: 15px; line-height: 1.5;
+
+  #clockBox { top: 16px; right: 16px; text-align: right; min-width: 150px; }
+  #clock { font-size: 27px; line-height: 1; }
+  #motes { font-size: 15px; color: #f0c96e; margin-top: 5px; }
+  #mode { font-size: 13px; font-style: italic; color: #cfc4a8; margin-top: 3px; }
+
+  #buttons { position: fixed; top: 128px; right: 16px; z-index: 6; display: flex; gap: 8px; }
+  #buttons button {
+    font-family: inherit; font-size: 14px; color: #f2ead8;
+    background: rgba(22,28,38,0.86); border: 1px solid rgba(232,205,150,0.4);
+    border-radius: 10px; padding: 7px 14px; cursor: pointer;
   }
-  #clock { font-size: 20px; color: #ffe9b8; }
-  #motes { color: #ffd65c; }
-  #mode { font-style: italic; color: #d8e6c8; font-size: 13.5px; }
-  #minimap {
-    position: absolute; right: 18px; bottom: 18px; width: 196px; height: 196px;
-    border-radius: 50%; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  #buttons button:hover { background: rgba(52,62,80,0.92); }
+
+  #minimapWrap {
+    position: fixed; right: 18px; bottom: 18px; z-index: 5;
+    width: 198px; height: 198px; border-radius: 50%;
+    border: 2px solid rgba(232,205,150,0.55);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+    overflow: hidden; pointer-events: none; background: #20301e;
   }
+  #minimap { display: block; width: 198px; height: 198px; }
+
+  #hint {
+    position: fixed; left: 18px; bottom: 16px; z-index: 5;
+    font-size: 14px; line-height: 1.55; color: rgba(244,238,222,0.92);
+    text-shadow: 0 1px 5px rgba(0,0,0,0.75); pointer-events: none;
+  }
+  #staminaWrap {
+    position: fixed; left: 18px; bottom: 74px; z-index: 5;
+    width: 168px; height: 8px; border-radius: 5px;
+    background: rgba(16,20,28,0.55); border: 1px solid rgba(232,205,150,0.35);
+    overflow: hidden; opacity: 0; transition: opacity 0.3s;
+  }
+  #stamina { height: 100%; width: 100%; background: linear-gradient(90deg, #d9a84e, #f0c96e); }
+
   #prompt {
-    position: absolute; left: 50%; bottom: 118px; transform: translateX(-50%);
-    padding: 9px 20px; font-size: 17px; pointer-events: none; white-space: nowrap;
+    position: fixed; left: 50%; bottom: 118px; transform: translateX(-50%);
+    z-index: 6; font-size: 18px; padding: 10px 22px; border-radius: 999px;
+    background: rgba(20,24,32,0.88); border: 1px solid rgba(232,205,150,0.5);
+    box-shadow: 0 8px 22px rgba(0,0,0,0.4);
+    opacity: 0; transition: opacity 0.18s; pointer-events: none; white-space: nowrap;
   }
+  #prompt b { color: #f0c96e; }
   #toast {
-    position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%);
-    max-width: min(760px, 88vw); padding: 11px 22px; font-size: 17.5px;
-    line-height: 1.4; text-align: center; pointer-events: none;
+    position: fixed; left: 50%; bottom: 52px; transform: translateX(-50%);
+    z-index: 6; font-size: 19px; text-align: center; max-width: 640px;
+    padding: 13px 28px; border-radius: 14px;
+    background: rgba(24,22,18,0.9); border: 1px solid rgba(232,205,150,0.45);
+    box-shadow: 0 10px 26px rgba(0,0,0,0.45);
+    opacity: 0; transition: opacity 0.35s; pointer-events: none;
   }
-  #stamina {
-    position: absolute; left: 18px; bottom: 22px; width: 190px; height: 12px;
-    border-radius: 7px; overflow: hidden; transition: opacity 0.4s;
-    background: rgba(20, 18, 14, 0.65); border: 1px solid rgba(255, 214, 140, 0.5);
-  }
-  #stamina-fill { height: 100%; width: 100%; background: linear-gradient(90deg, #e8a13c, #ffd65c); }
-  #controls-hint {
-    position: absolute; left: 18px; bottom: 44px; font-size: 13px;
-    color: rgba(255, 248, 230, 0.82); text-shadow: 0 1px 4px rgba(0,0,0,0.7);
-    pointer-events: none; line-height: 1.55;
-  }
-  .corner-buttons { position: absolute; right: 18px; top: 128px; display: flex; gap: 8px; }
-  .corner-buttons button {
-    font-family: inherit; font-size: 13.5px; color: #fff3d6; cursor: pointer;
-    background: rgba(38, 30, 20, 0.8); border: 1px solid rgba(255, 214, 140, 0.55);
-    border-radius: 9px; padding: 6px 12px;
-  }
-  .corner-buttons button:hover { background: rgba(84, 62, 32, 0.9); }
+
   .overlay {
-    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    background: radial-gradient(ellipse at center, rgba(16, 20, 36, 0.18), rgba(10, 12, 24, 0.62));
-    z-index: 5;
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 32px;
   }
+  #title { background: radial-gradient(ellipse at 50% 42%, rgba(10,16,26,0.04), rgba(10,16,26,0.38) 80%); }
+  #title .kicker { font-size: 15px; letter-spacing: 0.5em; color: #f0d48a; text-transform: uppercase;
+    text-shadow: 0 2px 10px rgba(0,0,0,0.8); }
+  #title h1 {
+    font-size: 84px; font-weight: normal; letter-spacing: 0.04em; margin: 14px 0 10px;
+    color: #fdf6e0; text-shadow: 0 4px 26px rgba(0,0,0,0.75), 0 0 64px rgba(240,190,90,0.35);
+  }
+  #title .sub { font-size: 21px; font-style: italic; color: #f4ecd4; max-width: 640px; line-height: 1.5;
+    text-shadow: 0 2px 10px rgba(0,0,0,0.85); }
+  #title .controls { margin-top: 30px; font-size: 16px; line-height: 1.9; color: #efe6cc;
+    text-shadow: 0 2px 8px rgba(0,0,0,0.9); }
+  #startBtn {
+    margin-top: 34px; font-family: inherit; font-size: 21px; letter-spacing: 0.06em;
+    color: #2a2012; background: linear-gradient(180deg, #f4d488, #dda94e);
+    border: none; border-radius: 999px; padding: 15px 46px; cursor: pointer;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.5);
+  }
+  #startBtn:hover { background: linear-gradient(180deg, #ffe2a0, #eab95e); }
+
+  #help, #bigmap { background: rgba(10,14,20,0.72); display: none; }
   .card {
-    max-width: 640px; width: min(92vw, 640px); padding: 36px 44px; text-align: center;
-    background: linear-gradient(165deg, rgba(46, 36, 24, 0.94), rgba(28, 24, 20, 0.94));
-    border: 1px solid rgba(255, 214, 140, 0.7); border-radius: 18px;
-    box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+    background: linear-gradient(165deg, rgba(30,36,48,0.97), rgba(18,22,30,0.97));
+    border: 1px solid rgba(232,205,150,0.45); border-radius: 18px;
+    padding: 34px 44px; max-width: 620px; box-shadow: 0 24px 60px rgba(0,0,0,0.6);
   }
-  .card h1 { font-size: 52px; font-weight: 600; letter-spacing: 0.02em; color: #ffe9b8; }
-  .card h2 { font-size: 30px; font-weight: 600; color: #ffe9b8; margin-bottom: 12px; }
-  .card .subtitle { font-size: 18px; font-style: italic; color: #f4d9a0; margin: 8px 0 18px; }
-  .card p { font-size: 16.5px; line-height: 1.55; color: #f6ecd4; margin-bottom: 14px; }
-  .card .keys { font-size: 14.5px; line-height: 1.9; color: #e8dcbc; }
-  .card .keys b { color: #ffd65c; font-weight: 600; }
-  .big-button {
-    font-family: inherit; font-size: 20px; cursor: pointer; margin-top: 14px;
-    color: #3a2a10; background: linear-gradient(180deg, #ffd65c, #e8a13c);
-    border: none; border-radius: 12px; padding: 13px 36px;
-    box-shadow: 0 6px 20px rgba(232, 161, 60, 0.4);
-  }
-  .big-button:hover { filter: brightness(1.07); }
-  #bigmap { width: min(78vmin, 720px); height: min(78vmin, 720px); border-radius: 10px; }
-  .map-caption { margin-top: 12px; font-size: 16px; font-style: italic; color: #f4d9a0; text-align: center; }
+  .card h2 { font-size: 30px; font-weight: normal; color: #f4d488; margin-bottom: 16px; }
+  .card p, .card li { font-size: 17px; line-height: 1.65; color: #efe6cc; text-align: left; }
+  .card ul { list-style: none; }
+  .card b { color: #f0c96e; font-weight: normal; }
+  .card .foot { margin-top: 18px; font-style: italic; color: #cfc4a8; text-align: center; }
+  #bigmapCanvas { border-radius: 14px; border: 1px solid rgba(232,205,150,0.45);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.6); }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
 <canvas id="game"></canvas>
 
-<div id="quest" class="panel">
-  <div id="quest-title">The Keeper’s Round</div>
-  <div id="quest-text">Speak with Keeper Wren in Ember Village</div>
-  <div id="quest-dist"></div>
+<div class="panel" id="quest">
+  <div class="kicker" id="questKicker">The Keeper's Round</div>
+  <div class="title" id="questTitle">Light the five way-lanterns along the roads</div>
+  <div class="where" id="questWhere">Way-lantern</div>
 </div>
 
-<div id="compass-wrap" class="panel"><canvas id="compass" width="420" height="46"></canvas></div>
+<div class="panel" id="compassWrap"><canvas id="compass" width="440" height="52"></canvas></div>
 
-<div id="status" class="panel">
-  <div id="clock">08:16</div>
-  <div id="motes">✦ 0 ember motes</div>
+<div class="panel" id="clockBox">
+  <div id="clock">08:00</div>
+  <div id="motes">&#10022; 0 ember motes</div>
   <div id="mode">On foot</div>
 </div>
-
-<div class="corner-buttons">
-  <button id="map-button" type="button">Map (M)</button>
-  <button id="sound-button" type="button">Sound on</button>
+<div id="buttons">
+  <button id="mapBtn" type="button">Map (M)</button>
+  <button id="soundBtn" type="button">Sound on</button>
 </div>
 
-<canvas id="minimap" width="392" height="392"></canvas>
+<div id="minimapWrap"><canvas id="minimap" width="198" height="198"></canvas></div>
+<div id="staminaWrap"><div id="stamina"></div></div>
+<div id="hint">WASD walk &middot; Shift run &middot; E interact<br>Drag to look &middot; Wheel zoom &middot; M map &middot; H help</div>
+<div id="prompt"></div>
+<div id="toast"></div>
 
-<div id="controls-hint">
-  WASD walk · Shift run · E interact<br>
-  Drag to look · Wheel zoom · M map · H help
+<div class="overlay" id="title">
+  <div class="kicker">An open-world keeper's round</div>
+  <h1>The Lantern Vale</h1>
+  <div class="sub">Five way-lanterns have gone cold, the miller waits for his grain,
+    and the great lamp sleeps. Walk the vale, ride the wind cart, row Mirror Lake —
+    and bring the light back before night.</div>
+  <div class="controls">
+    WASD walk &middot; Shift run &middot; drag to look &middot; wheel zoom<br>
+    E interact &middot; M map &middot; H help
+  </div>
+  <button id="startBtn" type="button">Begin the round</button>
 </div>
-<div id="stamina"><div id="stamina-fill"></div></div>
-<div id="prompt" class="panel" style="display:none"></div>
-<div id="toast" class="panel" style="display:none"></div>
 
-<div id="title-screen" class="overlay">
+<div class="overlay" id="help">
   <div class="card">
-    <h1>The Lantern Vale</h1>
-    <div class="subtitle">an open-world keeper’s round</div>
-    <p>
-      You are the lantern-keeper’s apprentice in a wide green valley: Ember Village
-      and its market, Mirror Lake, a windmill on the hill, a lighthouse over the
-      water, a stone circle in the south and Snowpeak watching from the north.
-      Five way-lanterns have gone cold along the roads. Light them, carry the
-      miller’s grain, wake the great lamp — and be home before dark.
-    </p>
-    <p class="keys">
-      <b>WASD</b> walk &nbsp; <b>Shift</b> run &nbsp; <b>E</b> talk / light / ride<br>
-      <b>Drag</b> look around &nbsp; <b>Wheel</b> zoom &nbsp; <b>M</b> map &nbsp; <b>H</b> help<br>
-      Take the <b>wind cart</b> on the roads, the <b>rowing boat</b> on the lake.
-    </p>
-    <button id="begin-button" class="big-button" type="button">Begin the round</button>
+    <h2>The Keeper's Round</h2>
+    <ul>
+      <li><b>W A S D</b> — walk the vale &nbsp;&middot;&nbsp; <b>Shift</b> — run (watch your breath)</li>
+      <li><b>Drag</b> — look around &nbsp;&middot;&nbsp; <b>Wheel</b> — zoom the camera</li>
+      <li><b>E</b> — light a lantern, talk, pick up, board the wind cart or the boat</li>
+      <li><b>M</b> — the vale map &nbsp;&middot;&nbsp; <b>H</b> — this help</li>
+    </ul>
+    <p style="margin-top:14px">The wind cart is fastest on the dirt roads and drags on grass.
+      The boat rows Mirror Lake. Thirty ember motes drift around the vale for keepers
+      who wander. A full day turns in about eight minutes — dusk is when the vale glows.</p>
+    <p class="foot">Press H or click to return to the vale.</p>
   </div>
 </div>
 
-<div id="help-screen" class="overlay" style="display:none">
-  <div class="card">
-    <h2>How to keep the vale</h2>
-    <p class="keys">
-      <b>W A S D</b> — walk (the camera decides which way is forward)<br>
-      <b>Shift</b> — run, while your stamina lasts<br>
-      <b>E</b> — talk, light a lantern, take or leave the cart and boat<br>
-      <b>Drag mouse</b> — look around &nbsp; <b>Double-click</b> — pointer lock<br>
-      <b>Wheel</b> — camera distance &nbsp; <b>M</b> — map of the vale &nbsp; <b>Esc</b> — close<br>
-      The gold marker and the dashed line on your minimap show the way.
-      Ember motes ✦ drift where the view is best — gather all thirty.
-      Night falls every eight minutes; the lanterns you lit will guide you.
-    </p>
-    <p>Press H or Esc to return to the valley.</p>
-  </div>
-</div>
-
-<div id="map-screen" class="overlay" style="display:none">
-  <div>
-    <canvas id="bigmap" width="720" height="720"></canvas>
-    <div class="map-caption">The Lantern Vale — roads in cream, your route in gold. Press M to close.</div>
-  </div>
-</div>
-
-<div id="complete-screen" class="overlay" style="display:none">
-  <div class="card">
-    <h2>✦ The Vale Is Lit ✦</h2>
-    <p id="complete-stats"></p>
-    <button id="complete-close" class="big-button" type="button">Keep wandering</button>
-  </div>
+<div class="overlay" id="bigmap">
+  <canvas id="bigmapCanvas" width="620" height="620"></canvas>
+  <p style="margin-top:14px; font-style:italic; color:#efe6cc; text-shadow:0 2px 8px #000;">
+    The Lantern Vale — press M or click to close</p>
 </div>
 
 <script type="module" src="src/main.js"></script>
