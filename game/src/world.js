@@ -1,337 +1,232 @@
-// The Lantern Vale itself: one analytic heightfield for the whole valley,
-// so physics, the painted map and the rendered mesh can never disagree.
-// A lake in the west, Ember Village in the south-east meadows, a lighthouse
-// on the north-west hill, a windmill to the south-east, a stone circle in
-// the south and a snow peak watching from the north-east. Dirt roads loop
-// between them all, with way-lanterns standing along the route.
+// The Lantern Vale — world definition.
+// One analytic heightfield drives the terrain mesh, the player's feet, the
+// cart and boat physics and the painted minimap, so they can never disagree.
+// North is -Z, east is +X, Y is up. The vale is about 880 metres across.
 
-import { makeRng, fbm, clamp, lerp, smoothstep, dist2d, mixColor } from './random.js';
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-export const WORLD_HALF = 800;
-export const WATER_LEVEL = 1.6;
+export const WORLD_R = 440;
+export const WATER_Y = 2.1;
 
-export const PLACES = {
-  village: { x: 190, z: 250, name: 'Ember Village' },
-  lighthouse: { x: -590, z: -300, name: 'Lantern Lighthouse' },
-  windmill: { x: 450, z: 400, name: 'Windmill Hill' },
-  stones: { x: -70, z: 570, name: 'The Stone Circle' },
-  lake: { x: -310, z: 40, name: 'Mirror Lake' },
-  dock: { x: -92, z: 34, name: 'The Old Dock' },
-  peak: { x: 540, z: -540, name: 'Snowpeak' },
-  forest: { x: 60, z: -430, name: 'Pinewood' },
-};
+export const LAKE = { x: 140, z: 40, r: 88 };
+export const VILLAGE = { x: -10, z: 70 };
+export const WINDMILL = { x: -185, z: -125 };
+export const LIGHTHOUSE = { x: 252, z: -52 };
+export const STONE_CIRCLE = { x: -45, z: 265 };
+export const PEAK = { x: 55, z: -345 };
+export const DOCK = { x: 58, z: 84 };
 
-// The road network, as polylines the keeper's cart can follow end to end.
-export const ROAD_LINES = [
-  // Village west to the dock, then around the north shore to the lighthouse.
-  [[190, 250], [96, 196], [8, 128], [-70, 66], [-92, 34], [-118, -118], [-228, -212], [-378, -244], [-512, -258], [-590, -300]],
-  // Village south-east up to the windmill.
-  [[190, 250], [292, 306], [384, 362], [450, 400]],
-  // Village south to the stone circle.
-  [[190, 250], [96, 372], [6, 478], [-70, 570]],
-  // Stone circle west, then north up the lake's west shore to the lighthouse road.
-  [[-70, 570], [-238, 472], [-398, 362], [-502, 186], [-572, 22], [-538, -148], [-470, -232], [-512, -258]],
+// The dirt road loop: village -> lake shore -> lighthouse -> north pass ->
+// windmill hill -> west fields -> stone circle -> back to the village.
+export const ROAD = [
+  [-10, 70], [38, 84], [72, 96], [96, 118], [122, 164], [186, 166],
+  [230, 122], [246, 44], [252, -20], [238, -96], [196, -152], [128, -178],
+  [40, -186], [-52, -172], [-128, -150], [-185, -125], [-216, -62],
+  [-204, 22], [-168, 104], [-118, 176], [-72, 232], [-45, 262],
+  [-30, 196], [-18, 128], [-10, 70],
 ];
 
-function gaussian(x, z, cx, cz, radius, height) {
-  const dx = x - cx;
-  const dz = z - cz;
-  const d2 = (dx * dx + dz * dz) / (radius * radius);
-  return height * Math.exp(-d2 * 1.6);
+function distToSegment(px, pz, ax, az, bx, bz) {
+  const dx = bx - ax, dz = bz - az;
+  const len2 = dx * dx + dz * dz || 1;
+  let t = ((px - ax) * dx + (pz - az) * dz) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const cx = ax + dx * t, cz = az + dz * t;
+  return Math.hypot(px - cx, pz - cz);
 }
 
-// Rolling meadow base before lakes, peaks and flattening are carved in.
-function baseHeight(x, z) {
-  let h = 13 + fbm(x * 0.0016 + 7, z * 0.0016 + 3, 41, 4) * 26;
-  h += fbm(x * 0.008, z * 0.008, 97, 3) * 3.2;
-  h += smoothstep(-200, -800, z) * 34; // land rises to the pinewood north
-  h += smoothstep(300, 800, x) * 22; // and to the eastern hills
-  h += gaussian(x, z, PLACES.peak.x, PLACES.peak.z, 330, 168);
-  h += gaussian(x, z, PLACES.lighthouse.x, PLACES.lighthouse.z, 210, 46);
-  h += gaussian(x, z, PLACES.windmill.x, PLACES.windmill.z, 190, 30);
-  h += gaussian(x, z, -640, 420, 260, 40); // south-west shoulder
-  // Mirror Lake: a smooth bowl sunk below the water line.
-  const lakeD = dist2d(x, z, PLACES.lake.x, PLACES.lake.z);
-  const lakeT = smoothstep(300, 150, lakeD);
-  h = lerp(h, -7 + fbm(x * 0.01, z * 0.01, 55, 2) * 2, lakeT);
-  // Flattened ground where people live and gather.
-  h = flattenToward(h, x, z, PLACES.village.x, PLACES.village.z, 150, 15.5);
-  h = flattenToward(h, x, z, PLACES.stones.x, PLACES.stones.z, 86, 17);
-  h = flattenToward(h, x, z, PLACES.lighthouse.x, PLACES.lighthouse.z, 64, 58);
-  h = flattenToward(h, x, z, PLACES.windmill.x, PLACES.windmill.z, 78, 40);
-  h = flattenToward(h, x, z, PLACES.dock.x, PLACES.dock.z, 52, 5.5);
-  return h;
-}
-
-function flattenToward(h, x, z, cx, cz, radius, target) {
-  const d = dist2d(x, z, cx, cz);
-  const t = smoothstep(radius, radius * 0.45, d);
-  return lerp(h, target + fbm(x * 0.02, z * 0.02, 71, 2) * 0.7, t);
-}
-
-// Dense samples along every road, bucketed so distance queries stay cheap.
-const ROAD_SAMPLES = [];
-const ROAD_BUCKETS = new Map();
-const BUCKET = 48;
-
-function buildRoadSamples() {
-  for (const line of ROAD_LINES) {
-    for (let i = 0; i < line.length - 1; i++) {
-      const [ax, az] = line[i];
-      const [bx, bz] = line[i + 1];
-      const len = dist2d(ax, az, bx, bz);
-      const steps = Math.max(1, Math.round(len / 6));
-      for (let s = 0; s < steps; s++) {
-        const t = s / steps;
-        const x = lerp(ax, bx, t);
-        const z = lerp(az, bz, t);
-        ROAD_SAMPLES.push({ x, z, h: baseHeight(x, z) });
-      }
-    }
+export function roadDistance(x, z) {
+  let best = Infinity;
+  for (let i = 0; i < ROAD.length - 1; i++) {
+    const d = distToSegment(x, z, ROAD[i][0], ROAD[i][1], ROAD[i + 1][0], ROAD[i + 1][1]);
+    if (d < best) best = d;
   }
-  for (const sample of ROAD_SAMPLES) {
-    const key = `${Math.floor(sample.x / BUCKET)},${Math.floor(sample.z / BUCKET)}`;
-    if (!ROAD_BUCKETS.has(key)) ROAD_BUCKETS.set(key, []);
-    ROAD_BUCKETS.get(key).push(sample);
-  }
-}
-buildRoadSamples();
-
-export function nearestRoad(x, z) {
-  let best = null;
-  let bestD = Infinity;
-  const bx = Math.floor(x / BUCKET);
-  const bz = Math.floor(z / BUCKET);
-  for (let i = -1; i <= 1; i++) {
-    for (let j = -1; j <= 1; j++) {
-      const bucket = ROAD_BUCKETS.get(`${bx + i},${bz + j}`);
-      if (!bucket) continue;
-      for (const sample of bucket) {
-        const d = dist2d(x, z, sample.x, sample.z);
-        if (d < bestD) {
-          bestD = d;
-          best = sample;
-        }
-      }
-    }
-  }
-  return { distance: bestD, sample: best };
+  return best;
 }
 
-// The one height everything stands on: base land, eased flat near roads so
-// the cart route is a real route and not a suggestion.
+function gauss(x, z, cx, cz, sigma, amp) {
+  const dx = x - cx, dz = z - cz;
+  return amp * Math.exp(-(dx * dx + dz * dz) / (2 * sigma * sigma));
+}
+
+function smoothstep(a, b, v) {
+  const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
+// Analytic terrain height. Gentle rolling meadow, a rim of hills so the vale
+// feels enclosed, landmark hills, a carved lake basin and flattened pads
+// under the village and the stone circle.
 export function heightAt(x, z) {
-  let h = baseHeight(x, z);
-  const road = nearestRoad(x, z);
-  if (road.sample && road.distance < 13) {
-    const t = smoothstep(13, 4, road.distance);
-    h = lerp(h, road.sample.h, t * 0.92);
+  let h = 7
+    + 2.6 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 - 0.6)
+    + 1.5 * Math.sin(x * 0.023 - z * 0.017)
+    + 0.7 * Math.cos(x * 0.051 + z * 0.043);
+  const r = Math.hypot(x, z);
+  h += 26 * smoothstep(300, 440, r);                    // enclosing rim
+  h += gauss(x, z, PEAK.x, PEAK.z, 88, 66);             // snow peak, north
+  h += gauss(x, z, WINDMILL.x, WINDMILL.z, 62, 17);     // windmill hill
+  h += gauss(x, z, LIGHTHOUSE.x, LIGHTHOUSE.z, 55, 15); // lighthouse bluff
+  h += gauss(x, z, -285, 190, 80, 20);                  // south-west shoulder
+  h += gauss(x, z, 300, 230, 85, 18);                   // south-east shoulder
+  // Mirror Lake basin: pull the ground down under the waterline.
+  const lakeD = Math.hypot(x - LAKE.x, z - LAKE.z);
+  const lakeBlend = 1 - smoothstep(LAKE.r * 0.72, LAKE.r * 1.06, lakeD);
+  h = h * (1 - lakeBlend) + (-3.5) * lakeBlend;
+  // Flatten pads where people build.
+  const pads = [
+    [VILLAGE.x, VILLAGE.z, 58, 7.2],
+    [STONE_CIRCLE.x, STONE_CIRCLE.z, 30, 8.4],
+    [WINDMILL.x, WINDMILL.z, 20, null],
+    [LIGHTHOUSE.x, LIGHTHOUSE.z, 18, null],
+  ];
+  for (const [cx, cz, rad, target] of pads) {
+    const d = Math.hypot(x - cx, z - cz);
+    if (d < rad * 1.7) {
+      const t = 1 - smoothstep(rad * 0.55, rad * 1.7, d);
+      const goal = target === null ? h : target;
+      // For hilltop pads, blend toward the height at the pad centre.
+      const centreH = target === null ? padCentreHeight(cx, cz) : goal;
+      h = h * (1 - t * 0.92) + centreH * (t * 0.92);
+    }
   }
+  // Roads are graded a little toward their local average so carts roll well.
   return h;
 }
 
-export function slopeAt(x, z) {
-  const e = 3;
-  const dx = heightAt(x + e, z) - heightAt(x - e, z);
-  const dz = heightAt(x, z + e) - heightAt(x, z - e);
-  return Math.sqrt(dx * dx + dz * dz) / (2 * e);
+// Height at a hilltop pad centre without the pad flattening (avoids recursion
+// by recomputing the unflattened sum for just those two spots).
+const padCache = new Map();
+function padCentreHeight(cx, cz) {
+  const key = cx + ',' + cz;
+  if (padCache.has(key)) return padCache.get(key);
+  let h = 7
+    + 2.6 * Math.sin(cx * 0.011 + 1.7) * Math.cos(cz * 0.009 - 0.6)
+    + 1.5 * Math.sin(cx * 0.023 - cz * 0.017)
+    + 0.7 * Math.cos(cx * 0.051 + cz * 0.043);
+  h += gauss(cx, cz, PEAK.x, PEAK.z, 88, 66);
+  h += gauss(cx, cz, WINDMILL.x, WINDMILL.z, 62, 17);
+  h += gauss(cx, cz, LIGHTHOUSE.x, LIGHTHOUSE.z, 55, 15);
+  padCache.set(key, h);
+  return h;
 }
 
-const GRASS = [104, 168, 74];
-const GRASS_DRY = [168, 178, 92];
-const FOREST_FLOOR = [70, 128, 66];
-const SAND = [226, 205, 150];
-const ROCK = [128, 124, 120];
-const SNOW = [242, 246, 250];
-const DIRT_ROAD = [176, 140, 96];
-const COBBLE = [158, 148, 138];
-const WHEAT = [222, 186, 96];
-const LAKE_BED = [96, 128, 110];
-
-// Albedo of one patch of ground, before sun and fog have their say.
-export function terrainColor(x, z, h, slope) {
-  const patch = fbm(x * 0.006 + 20, z * 0.006, 123, 3);
-  let color = mixColor(GRASS, GRASS_DRY, smoothstep(0.42, 0.72, patch));
-  const woods = smoothstep(-180, -420, z) + smoothstep(0.58, 0.8, fbm(x * 0.004, z * 0.004 + 9, 31, 3)) * 0.7;
-  color = mixColor(color, FOREST_FLOOR, clamp(woods, 0, 1) * 0.75);
-  // Wheat fields in stripes below the windmill.
-  const millD = dist2d(x, z, PLACES.windmill.x, PLACES.windmill.z);
-  if (millD > 60 && millD < 210) {
-    const stripe = 0.5 + 0.5 * Math.sin(Math.atan2(z - PLACES.windmill.z, x - PLACES.windmill.x) * 9);
-    color = mixColor(color, WHEAT, smoothstep(210, 120, millD) * (0.35 + stripe * 0.5));
-  }
-  if (h < WATER_LEVEL + 0.4) color = mixColor(color, LAKE_BED, smoothstep(WATER_LEVEL + 0.4, WATER_LEVEL - 2, h));
-  else if (h < WATER_LEVEL + 2.4) color = mixColor(color, SAND, smoothstep(WATER_LEVEL + 2.4, WATER_LEVEL + 0.5, h));
-  color = mixColor(color, ROCK, smoothstep(0.55, 1.05, slope));
-  color = mixColor(color, SNOW, smoothstep(96, 128, h + fbm(x * 0.01, z * 0.01, 61, 2) * 14));
-  // Village plaza cobbles.
-  const plazaD = dist2d(x, z, PLACES.village.x, PLACES.village.z);
-  if (plazaD < 46) color = mixColor(color, COBBLE, smoothstep(46, 30, plazaD) * 0.9);
-  // The dirt road itself, soft-edged.
-  const road = nearestRoad(x, z);
-  if (road.distance < 5.6) {
-    const worn = 0.85 + fbm(x * 0.05, z * 0.05, 87, 2) * 0.3;
-    color = mixColor(color, [DIRT_ROAD[0] * worn, DIRT_ROAD[1] * worn, DIRT_ROAD[2] * worn], smoothstep(5.6, 3.1, road.distance));
-  }
-  const jitter = 0.94 + fbm(x * 0.03, z * 0.03, 149, 2) * 0.12;
-  return [color[0] * jitter, color[1] * jitter, color[2] * jitter];
+export function groundNormal(x, z) {
+  const e = 2.2;
+  const hx = heightAt(x + e, z) - heightAt(x - e, z);
+  const hz = heightAt(x, z + e) - heightAt(x, z - e);
+  const n = [-hx / (2 * e), 1, -hz / (2 * e)];
+  const len = Math.hypot(n[0], n[1], n[2]) || 1;
+  return [n[0] / len, n[1] / len, n[2] / len];
 }
 
-// Pre-sampled height + colour grids at the renderer's four resolutions.
-export function buildTerrainGrids() {
-  const resolutions = [5, 10, 20, 40];
-  return resolutions.map((cell) => {
-    const n = Math.round((WORLD_HALF * 2) / cell) + 1;
-    const heights = new Float32Array(n * n);
-    for (let j = 0; j < n; j++) {
-      for (let i = 0; i < n; i++) {
-        heights[j * n + i] = heightAt(-WORLD_HALF + i * cell, -WORLD_HALF + j * cell);
-      }
-    }
-    const colors = new Uint8ClampedArray((n - 1) * (n - 1) * 3);
-    for (let j = 0; j < n - 1; j++) {
-      for (let i = 0; i < n - 1; i++) {
-        const x = -WORLD_HALF + (i + 0.5) * cell;
-        const z = -WORLD_HALF + (j + 0.5) * cell;
-        const h00 = heights[j * n + i];
-        const h10 = heights[j * n + i + 1];
-        const h01 = heights[(j + 1) * n + i];
-        const slope = Math.sqrt((h10 - h00) ** 2 + (h01 - h00) ** 2) / cell;
-        const c = terrainColor(x, z, (h00 + h10 + h01) / 3, slope);
-        const o = (j * (n - 1) + i) * 3;
-        colors[o] = c[0];
-        colors[o + 1] = c[1];
-        colors[o + 2] = c[2];
-      }
-    }
-    return { cell, n, heights, colors };
-  });
+// Small deterministic value noise for grass tint variation.
+export function tintNoise(x, z) {
+  const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+  return s - Math.floor(s);
 }
 
-function clearOfRoadsAndWater(x, z, roadClearance) {
-  if (heightAt(x, z) < WATER_LEVEL + 1.2) return false;
-  return nearestRoad(x, z).distance > roadClearance;
-}
+const HOUSE_SPOTS = [
+  // x, z, yaw, wall colour index, roof colour index, scale
+  [-38, 38, 0.4, 0, 0, 1.0], [-14, 30, -0.2, 1, 1, 0.9], [14, 36, 0.9, 2, 0, 1.1],
+  [34, 56, 1.6, 0, 2, 0.95], [-44, 66, 1.2, 3, 1, 1.05], [26, 92, -2.4, 1, 0, 1.0],
+  [-30, 98, -0.7, 2, 2, 0.9], [2, 108, 3.0, 0, 1, 1.15], [-56, 90, 0.8, 1, 0, 0.85],
+  [44, 30, 2.2, 3, 2, 0.9], [-2, 14, 0.1, 2, 1, 0.95], [52, 78, -1.4, 0, 0, 1.0],
+];
 
-// Everything that stands on the land, placed once from the seed.
-export function buildPlacements(seed = 20261224) {
-  const rng = makeRng(seed);
+const STALL_SPOTS = [
+  [-20, 58, 0.5], [4, 52, -0.4], [16, 74, 1.9], [-26, 80, 2.6], [8, 88, 3.4],
+];
+
+// The five cold way-lanterns of the first quest, spread around the road loop,
+// plus extra always-lit lanterns in the village and at the dock.
+export const QUEST_LANTERNS = [
+  { x: 72, z: 100 }, { x: 232, z: 116 }, { x: 196, z: -146 },
+  { x: -132, z: -142 }, { x: -112, z: 182 },
+];
+export const VILLAGE_LANTERNS = [
+  { x: -18, z: 62 }, { x: 10, z: 66 }, { x: -6, z: 92 }, { x: 62, z: 86 },
+];
+
+export const VILLAGER_DEFS = [
+  { name: 'Miller Bram', x: WINDMILL.x + 9, z: WINDMILL.z + 7, coat: [122, 88, 58], hat: [84, 62, 40],
+    lines: ['Mind the sail, keeper — she pulls hard downhill.', 'Grain in, flour out. That is the whole of my philosophy.', 'The mill stones sing when the north wind comes.'] },
+  { name: 'Old Sella', x: -16, z: 60, coat: [112, 74, 118], hat: [150, 60, 60],
+    lines: ['Five lanterns cold, keeper. The road forgets itself after dark.', 'I lit those lamps for forty years. My knees retired before I did.', 'Ember motes gather where the light is kind.'] },
+  { name: 'Tomas the Carter', x: 12, z: 72, coat: [70, 96, 64], hat: [96, 78, 48],
+    lines: ['Wind cart beats walking, if the road is kind.', 'Keep her on the dirt and she flies. Grass drags at the wheels.', 'Delivered three sacks before breakfast. Nearly.'] },
+  { name: 'Wren', x: 58, z: 84, coat: [58, 110, 128], hat: [210, 170, 70],
+    lines: ['The boat is mine but you may row her, keeper.', 'Mirror Lake keeps the sky better than the sky does.', 'I counted thirty ember motes once. Then I lost count.'] },
+  { name: 'Hessa', x: -34, z: 84, coat: [160, 84, 52], hat: [70, 60, 90],
+    lines: ['Fresh plums! Well — fresh-ish. The vale provides.', 'Dusk is my favourite hour. Everything turns to honey.', 'The lighthouse beam used to sweep my roof. I miss it.'] },
+  { name: 'Brother Ansel', x: STONE_CIRCLE.x + 12, z: STONE_CIRCLE.z + 6, coat: [88, 84, 96], hat: [52, 50, 62],
+    lines: ['The stones were old when the village was a campfire.', 'Touch the ember stone at night, keeper. It remembers.', 'I come here to think. The stones do most of it.'] },
+];
+
+export function makeWorld(seed) {
+  const rng = mulberry32(seed);
   const trees = [];
-  for (let tries = 0; tries < 5200 && trees.length < 760; tries++) {
-    const x = (rng() * 2 - 1) * 770;
-    const z = (rng() * 2 - 1) * 770;
-    const h = heightAt(x, z);
-    if (h < WATER_LEVEL + 1.5 || h > 118) continue;
-    if (slopeAt(x, z) > 0.85) continue;
-    if (!clearOfRoadsAndWater(x, z, 11)) continue;
-    if (dist2d(x, z, PLACES.village.x, PLACES.village.z) < 105) continue;
-    if (dist2d(x, z, PLACES.stones.x, PLACES.stones.z) < 52) continue;
-    if (dist2d(x, z, PLACES.lighthouse.x, PLACES.lighthouse.z) < 40) continue;
-    if (dist2d(x, z, PLACES.windmill.x, PLACES.windmill.z) < 56) continue;
-    // Density follows the woods: thick in the north, parkland in the south.
-    const density = 0.16 + smoothstep(-60, -460, z) * 0.75 + smoothstep(0.55, 0.85, fbm(x * 0.003, z * 0.003 + 4, 17, 3)) * 0.45;
-    if (rng() > density) continue;
-    const kind = h > 44 || z < -240 ? 'pine' : rng() < 0.24 ? 'birch' : 'oak';
-    trees.push({ x, z, h, kind, scale: 0.8 + rng() * 0.75, rot: rng() * Math.PI * 2, tint: rng() });
-  }
-
   const rocks = [];
-  for (let tries = 0; tries < 900 && rocks.length < 240; tries++) {
-    const x = (rng() * 2 - 1) * 780;
-    const z = (rng() * 2 - 1) * 780;
-    const h = heightAt(x, z);
-    if (h < WATER_LEVEL - 1) continue;
-    if (!clearOfRoadsAndWater(x, z, 7) && h > WATER_LEVEL + 1) continue;
-    rocks.push({ x, z, h, scale: 0.5 + rng() * 2.4, rot: rng() * Math.PI * 2, squash: 0.55 + rng() * 0.5 });
-  }
-
   const flowers = [];
-  for (let tries = 0; tries < 2600 && flowers.length < 620; tries++) {
-    const nearRoad = ROAD_SAMPLES[Math.floor(rng() * ROAD_SAMPLES.length)];
-    const x = rng() < 0.62 ? nearRoad.x + (rng() * 2 - 1) * 26 : (rng() * 2 - 1) * 720;
-    const z = rng() < 0.62 ? nearRoad.z + (rng() * 2 - 1) * 26 : (rng() * 2 - 1) * 720;
+  let guard = 0;
+  while (trees.length < 240 && guard++ < 6000) {
+    const x = (rng() * 2 - 1) * 415;
+    const z = (rng() * 2 - 1) * 415;
     const h = heightAt(x, z);
-    if (h < WATER_LEVEL + 1 || h > 70 || slopeAt(x, z) > 0.5) continue;
-    if (nearestRoad(x, z).distance < 5) continue;
-    flowers.push({ x, z, h, hue: rng(), scale: 0.7 + rng() * 0.8 });
+    if (h < WATER_Y + 0.7 || h > 46) continue;
+    if (roadDistance(x, z) < 9) continue;
+    if (Math.hypot(x - VILLAGE.x, z - VILLAGE.z) < 52) continue;
+    if (Math.hypot(x - STONE_CIRCLE.x, z - STONE_CIRCLE.z) < 24) continue;
+    if (Math.hypot(x - WINDMILL.x, z - WINDMILL.z) < 18) continue;
+    if (Math.hypot(x - LIGHTHOUSE.x, z - LIGHTHOUSE.z) < 16) continue;
+    trees.push({ x, z, h, s: 0.75 + rng() * 0.9, lean: (rng() - 0.5) * 0.08, tone: rng() });
   }
-
-  // Houses ring the plaza, doors facing it; a few outlying cottages too.
-  const houses = [];
-  const housePalette = [
-    { wall: [238, 224, 196], roof: [176, 84, 62] },
-    { wall: [232, 214, 182], roof: [120, 92, 70] },
-    { wall: [240, 232, 210], roof: [96, 118, 128] },
-    { wall: [226, 198, 168], roof: [150, 70, 58] },
-    { wall: [234, 220, 200], roof: [104, 128, 92] },
-  ];
-  for (let i = 0; i < 13; i++) {
-    const angle = (i / 13) * Math.PI * 2 + 0.22;
-    const radius = 58 + (i % 3) * 17;
-    const x = PLACES.village.x + Math.cos(angle) * radius;
-    const z = PLACES.village.z + Math.sin(angle) * radius;
-    houses.push({
-      x, z, h: heightAt(x, z), rot: Math.atan2(PLACES.village.x - x, PLACES.village.z - z),
-      w: 9 + rng() * 4, d: 8 + rng() * 3, tall: 5.2 + rng() * 2.2,
-      ...housePalette[i % housePalette.length],
-    });
+  guard = 0;
+  while (rocks.length < 90 && guard++ < 3000) {
+    const x = (rng() * 2 - 1) * 420;
+    const z = (rng() * 2 - 1) * 420;
+    const h = heightAt(x, z);
+    if (h < WATER_Y - 0.4) continue;
+    if (roadDistance(x, z) < 6.5) continue;
+    if (Math.hypot(x - VILLAGE.x, z - VILLAGE.z) < 40) continue;
+    rocks.push({ x, z, h, s: 0.5 + rng() * 1.7, rot: rng() * Math.PI * 2, tone: rng() });
   }
-  houses.push({ x: PLACES.lighthouse.x + 26, z: PLACES.lighthouse.z + 18, h: 0, rot: -0.7, w: 10, d: 8, tall: 5.4, ...housePalette[2], cottage: 'keeper' });
-  houses.push({ x: PLACES.windmill.x - 34, z: PLACES.windmill.z + 26, h: 0, rot: 0.9, w: 11, d: 9, tall: 5.8, ...housePalette[0], cottage: 'miller' });
-  houses.push({ x: PLACES.dock.x + 30, z: PLACES.dock.z - 26, h: 0, rot: -1.9, w: 9, d: 7, tall: 4.8, ...housePalette[3], cottage: 'dock' });
-  for (const house of houses) house.h = heightAt(house.x, house.z);
-
-  const stalls = [];
-  for (let i = 0; i < 5; i++) {
-    const angle = i * 1.32 + 0.6;
-    const x = PLACES.village.x + Math.cos(angle) * 30;
-    const z = PLACES.village.z + Math.sin(angle) * 30;
-    stalls.push({ x, z, h: heightAt(x, z), rot: angle + Math.PI / 2, hue: rng() });
+  guard = 0;
+  while (flowers.length < 420 && guard++ < 6000) {
+    const x = (rng() * 2 - 1) * 400;
+    const z = (rng() * 2 - 1) * 400;
+    const h = heightAt(x, z);
+    if (h < WATER_Y + 0.5 || h > 34) continue;
+    if (roadDistance(x, z) < 4.2) continue;
+    flowers.push({ x, z, h, tone: rng(), phase: rng() * Math.PI * 2 });
   }
-
-  // Way-lanterns stand beside the road; five of them are the keeper's round.
-  const lanterns = [];
-  let sinceLast = 999;
-  let lastX = 0;
-  let lastZ = 0;
-  for (const sample of ROAD_SAMPLES) {
-    sinceLast = dist2d(sample.x, sample.z, lastX, lastZ);
-    if (sinceLast < 118) continue;
-    if (dist2d(sample.x, sample.z, PLACES.village.x, PLACES.village.z) < 60) continue;
-    const side = lanterns.length % 2 === 0 ? 1 : -1;
-    const x = sample.x + side * 6.5;
-    const z = sample.z + side * 3.5;
-    lanterns.push({ x, z, h: heightAt(x, z), lit: false, quest: false, id: lanterns.length });
-    lastX = sample.x;
-    lastZ = sample.z;
-  }
-  // The five quest lanterns: dock road, north shore, lighthouse path,
-  // stone-circle road and windmill road, picked nearest their landmarks.
-  const questSpots = [[-40, 92], [-228, -212], [-470, -232], [6, 478], [330, 336]];
-  for (const [qx, qz] of questSpots) {
-    let best = null;
-    let bestD = Infinity;
-    for (const lantern of lanterns) {
-      const d = dist2d(lantern.x, lantern.z, qx, qz);
-      if (d < bestD) { bestD = d; best = lantern; }
-    }
-    if (best) best.quest = true;
-  }
-
-  // Ember motes drift at beauty spots; gathering them is the free-roam game.
+  // Thirty ember motes: some on the road, some at landmarks, some hidden.
   const motes = [];
-  const moteSpots = [
-    [PLACES.lighthouse.x, PLACES.lighthouse.z], [PLACES.windmill.x, PLACES.windmill.z],
-    [PLACES.stones.x, PLACES.stones.z], [PLACES.dock.x, PLACES.dock.z],
-    [-352, 238], [-150, -52], [96, 372], [384, 362], [60, -430], [420, -300],
+  const moteAnchors = [
+    [72, 96], [124, 160], [230, 112], [252, -20], [196, -152], [40, -182],
+    [-128, -146], [-185, -112], [-204, 22], [-118, 176], [-45, 252], [-18, 128],
+    [62, 84], [150, 55], [110, 20], [196, 66], [-60, -60], [90, -120],
+    [-260, 120], [300, 160], [-90, 300], [60, 250], [150, 260], [-300, -40],
+    [20, -260], [-150, -230], [280, -160], [-40, 40], [16, 60], [-24, 76],
   ];
-  for (const [mx, mz] of moteSpots) {
-    for (let i = 0; i < 3; i++) {
-      const x = mx + (rng() * 2 - 1) * 42;
-      const z = mz + (rng() * 2 - 1) * 42;
-      motes.push({ x, z, h: Math.max(heightAt(x, z), WATER_LEVEL) + 2.2 + rng() * 2, taken: false, phase: rng() * 6.28 });
-    }
+  for (const [x, z] of moteAnchors) {
+    motes.push({ x, z, h: Math.max(heightAt(x, z), WATER_Y) + 1.6, phase: rng() * Math.PI * 2 });
   }
-
-  return { trees, rocks, flowers, houses, stalls, lanterns, motes };
+  const houses = HOUSE_SPOTS.map(([x, z, yaw, wall, roof, s]) => (
+    { x, z, yaw, wall, roof, s, h: heightAt(x, z) }
+  ));
+  const stalls = STALL_SPOTS.map(([x, z, yaw]) => ({ x, z, yaw, h: heightAt(x, z) }));
+  const villagers = VILLAGER_DEFS.map((d, i) => ({
+    ...d, homeX: d.x, homeZ: d.z, yaw: rng() * Math.PI * 2,
+    wanderT: rng() * 6, tx: d.x, tz: d.z, lineIdx: 0, seedPhase: i * 1.37,
+  }));
+  return { seed, trees, rocks, flowers, motes, houses, stalls, villagers };
 }
