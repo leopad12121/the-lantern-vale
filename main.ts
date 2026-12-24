@@ -1,19 +1,17 @@
-// The Lantern Vale hand-in (Node 22, standard library only). The game is
-// the game/ folder beside this file: plain static files a desktop browser
-// loads offline, no library and no network request. This program copies
-// game/ and screenshots/ to /output and writes /output/dossier.json with
-// the vendored make.fun library, exactly as the bounty asks.
+// The Lantern Vale — entry hand-in program (Node 22, standard library only).
 //
-// Serve the game locally with `node serve.ts`, then open
-// http://localhost:8080. Outside the grader's container,
-// MAKEFUN_OUTPUT_DIR stands in for /output:
+// The game is the static site under game/ (plain HTML/CSS/JS, no library, no
+// network). This program copies game/ and screenshots/ beside it into the
+// output directory (/output in the grader, MAKEFUN_OUTPUT_DIR locally) and
+// writes dossier.json there with the vendored make.fun library, under the
+// scorer's caps. Run locally with:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Play locally with: node serve.ts  (then open http://localhost:8080)
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DOSSIER_MAX_BYTES, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -25,9 +23,8 @@ if (existsSync(join(here, 'screenshots'))) {
   cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
 }
 
-// The gate's own caps, so a local run refuses what the scorer would refuse:
-// at most 4 screenshots of 256 KiB, game/ within 993 entries and 48 MiB,
-// paths within 1000 bytes, dossier text within 160 KiB.
+// The scorer's caps: dossier text, at most 4 screenshots of 256 KiB each,
+// at most 993 entries / 48 MiB under game/, paths at most 1000 bytes.
 const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -37,41 +34,13 @@ const caps: DossierCaps = {
 };
 
 try {
-  const dossier = buildDossier(out, caps);
-  writeFileSync(join(out, 'dossier.json'), dossier);
-  const shots = readdirSync(join(out, 'screenshots')).filter((name) => !name.startsWith('.'));
-  console.log(`The Lantern Vale: game/, ${shots.length} screenshots and dossier.json (${dossier.length} bytes) written to ${out}`);
+  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+  console.log(`dossier.json written to ${join(out, 'dossier.json')}`);
 } catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  console.error(`dossier refused: ${err.message}`);
-  console.error(refusalHints(out));
-  process.exit(1);
-}
-
-// Name the usual culprits when the dossier builder refuses: an oversized
-// screenshot, a missing index.html, a game tree past its caps.
-function refusalHints(root: string): string {
-  const lines: string[] = [];
-  const shotsDir = join(root, 'screenshots');
-  if (existsSync(shotsDir)) {
-    for (const name of readdirSync(shotsDir)) {
-      const path = join(shotsDir, name);
-      const stat = lstatSync(path);
-      if (stat.isFile() && stat.size > caps.screenshots.max_bytes) {
-        lines.push(`  screenshots/${name} is ${stat.size} bytes, over the ${caps.screenshots.max_bytes} cap`);
-      }
-    }
+  if (err instanceof DossierError) {
+    console.error(`main.ts: no dossier.json written: ${err.message}`);
+    process.exitCode = 1;
+  } else {
+    throw err;
   }
-  if (!existsSync(join(root, 'game', 'index.html'))) {
-    lines.push('  game/index.html is missing');
-  }
-  const dossierPath = join(root, 'dossier.json');
-  if (existsSync(dossierPath)) {
-    const fd = openSync(dossierPath, 'r');
-    const head = Buffer.alloc(64);
-    readSync(fd, head, 0, 64, 0);
-    closeSync(fd);
-    if (head.length > DOSSIER_MAX_BYTES) lines.push('  dossier.json is over its byte cap');
-  }
-  return lines.length ? `Likely causes:\n${lines.join('\n')}` : 'No local hint; check the caps in main.ts.';
 }
